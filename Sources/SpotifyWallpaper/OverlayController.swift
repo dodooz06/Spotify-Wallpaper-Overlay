@@ -10,6 +10,11 @@ final class OverlayController {
     private var songInfoVisibility = SongInfoVisibility.briefly
     private var songInfoPosition = SongInfoPosition.bottomLeft
     private var songInfoSize = SongInfoSize.standard
+    private var showLyrics = true
+    private var lyricsPosition = LyricsPosition.right
+    private var lyricsSize = SongInfoSize.standard
+    private var lyrics: Lyrics?
+    private var lyricsLine: Int?
     private var backgroundMode = OverlayBackgroundMode.albumColors
     private var backgroundBlur = 0.0
     private var backgroundBrightness = 0.0
@@ -38,6 +43,10 @@ final class OverlayController {
             $0.overlayView.setSongInfoVisibility(songInfoVisibility)
             $0.overlayView.setSongInfoPosition(songInfoPosition)
             $0.overlayView.setSongInfoSize(songInfoSize)
+            $0.overlayView.setLyricsOptions(
+                show: showLyrics, position: lyricsPosition, size: lyricsSize)
+            $0.overlayView.setLyrics(lyrics)
+            $0.overlayView.setLyricsLine(lyricsLine, animated: false)
             applyBackground(to: $0)
         }
         windows.forEach { $0.orderFrontRegardless() }
@@ -107,6 +116,28 @@ final class OverlayController {
     func setSongInfoSize(_ size: SongInfoSize) {
         songInfoSize = size
         windows.forEach { $0.overlayView.setSongInfoSize(size) }
+    }
+
+    func setLyricsOptions(show: Bool, position: LyricsPosition, size: SongInfoSize) {
+        showLyrics = show
+        lyricsPosition = position
+        lyricsSize = size
+        windows.forEach {
+            $0.overlayView.setLyricsOptions(show: show, position: position, size: size)
+        }
+    }
+
+    /// Nil means the current track has no synced lyrics (or they are turned off).
+    func setLyrics(_ lyrics: Lyrics?) {
+        self.lyrics = lyrics
+        lyricsLine = nil
+        windows.forEach { $0.overlayView.setLyrics(lyrics) }
+    }
+
+    func setLyricsLine(_ index: Int?, animated: Bool) {
+        guard index != lyricsLine else { return }
+        lyricsLine = index
+        windows.forEach { $0.overlayView.setLyricsLine(index, animated: animated) }
     }
 
     func revealSongInfo() {

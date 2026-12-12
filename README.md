@@ -34,6 +34,11 @@
   brightness.
 - **Every Space, no interaction cost** — the click-through overlay stays at the
   desktop level across macOS Spaces.
+- **Synced lyrics** — lyrics scroll beside the artwork in time with the song:
+  the line being sung lights up and the column glides up on a spring. Uses
+  Spotify's own lyrics when you connect your account, with
+  [LRCLIB](https://lrclib.net) as the fallback. Pick the side and text size, or
+  turn them off. Songs without synced lyrics keep the centered layout.
 - **Custom song info** — show the title and artist briefly, permanently, or
   never; choose the corner, center position, and text size; or reveal it by
   clicking the desktop.

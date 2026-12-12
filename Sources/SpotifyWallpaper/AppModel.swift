@@ -5,6 +5,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case display
     case background
     case songInfo
+    case lyrics
     case playback
     case missionControl
     case app
@@ -17,6 +18,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .display: return "Display"
         case .background: return "Background"
         case .songInfo: return "Song Info"
+        case .lyrics: return "Lyrics"
         case .playback: return "Playback"
         case .missionControl: return "Wallpaper"
         case .app: return "App"
@@ -43,6 +45,11 @@ final class AppModel: ObservableObject {
     @Published var songInfoPosition = SongInfoPosition.bottomLeft
     @Published var songInfoSize = SongInfoSize.standard
     @Published var clickToRevealSongInfo = false
+    @Published var showLyrics = true
+    @Published var lyricsPosition = LyricsPosition.right
+    @Published var lyricsSize = SongInfoSize.standard
+    /// Where the current track's lyrics came from, for the settings page.
+    @Published var lyricsStatus = ""
     @Published var backgroundMode = OverlayBackgroundMode.albumColors
     @Published var backgroundBlur = 0.0
     @Published var backgroundBrightness = 0.0
@@ -68,6 +75,9 @@ final class AppModel: ObservableObject {
     var setSongInfoPosition: (SongInfoPosition) -> Void = { _ in }
     var setSongInfoSize: (SongInfoSize) -> Void = { _ in }
     var setClickToRevealSongInfo: (Bool) -> Void = { _ in }
+    var setShowLyrics: (Bool) -> Void = { _ in }
+    var setLyricsPosition: (LyricsPosition) -> Void = { _ in }
+    var setLyricsSize: (SongInfoSize) -> Void = { _ in }
     var setBackgroundMode: (OverlayBackgroundMode) -> Void = { _ in }
     var setBackgroundBlur: (Double) -> Void = { _ in }
     var setBackgroundBrightness: (Double) -> Void = { _ in }

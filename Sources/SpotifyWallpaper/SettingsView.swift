@@ -64,6 +64,8 @@ struct SettingsView: View {
             backgroundSettings
         case .songInfo:
             songInfoSettings
+        case .lyrics:
+            lyricsSettings
         case .playback:
             playbackSettings
         case .missionControl:
@@ -235,6 +237,58 @@ struct SettingsView: View {
         }
     }
 
+    private var lyricsSettings: some View {
+        SettingsPanel(
+            title: "Lyrics",
+            subtitle: "Synced lyrics that scroll along with the song.",
+            systemImage: "quote.bubble") {
+            VStack(spacing: 13) {
+                SettingToggle(
+                    title: "Show lyrics",
+                    description: "Uses Spotify's lyrics when connected, otherwise LRCLIB. Songs without synced lyrics keep the centered layout.",
+                    isOn: Binding(
+                        get: { model.showLyrics },
+                        set: { model.setShowLyrics($0) }))
+                Divider()
+                SettingChoice(
+                    title: "Side",
+                    description: "The artwork moves to the other side.",
+                    selection: Binding(
+                        get: { model.lyricsPosition },
+                        set: { model.setLyricsPosition($0) }),
+                    choices: [
+                        ("Right", .right),
+                        ("Left", .left),
+                    ])
+                .opacity(model.showLyrics ? 1 : 0.45)
+                .disabled(!model.showLyrics)
+                Divider()
+                SettingChoice(
+                    title: "Text size",
+                    description: "Adjusts the lyric lines.",
+                    selection: Binding(
+                        get: { model.lyricsSize },
+                        set: { model.setLyricsSize($0) }),
+                    choices: [
+                        ("Small", .small),
+                        ("Standard", .standard),
+                        ("Large", .large),
+                    ])
+                .opacity(model.showLyrics ? 1 : 0.45)
+                .disabled(!model.showLyrics)
+                if model.showLyrics, !model.lyricsStatus.isEmpty {
+                    Divider()
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                        Text(model.lyricsStatus)
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     private var playbackSettings: some View {
         SettingsPanel(
             title: "When Playback Stops",
@@ -352,6 +406,7 @@ private extension SettingsPage {
         case .display: return "rectangle.on.rectangle"
         case .background: return "photo"
         case .songInfo: return "textformat"
+        case .lyrics: return "quote.bubble"
         case .playback: return "stop.circle"
         case .missionControl: return "rectangle.3.group"
         case .app: return "gearshape"
@@ -632,6 +687,10 @@ private struct DesktopPreview: View {
             return model.songInfoVisibility == .never
                 ? "Song information is hidden."
                 : "The sample title shows the selected position and text size."
+        case .lyrics:
+            return model.showLyrics
+                ? "The line being sung is highlighted and the lyrics glide up as the song plays."
+                : "Lyrics are off; the artwork stays centered."
         case .playback:
             switch model.desktopFrameMode {
             case .always:
@@ -659,7 +718,20 @@ private struct DesktopPreview: View {
                 previewBackground
 
                 if !isStoppedPreview {
-                    mediaCard(in: size)
+                    if model.showLyrics {
+                        HStack(spacing: size.width * 0.06) {
+                            if model.lyricsPosition == .right {
+                                mediaCard(in: size)
+                                lyricsPreview(in: size)
+                            } else {
+                                lyricsPreview(in: size)
+                                mediaCard(in: size)
+                            }
+                        }
+                        .padding(.top, size.height * 0.06)
+                    } else {
+                        mediaCard(in: size)
+                    }
                     if model.songInfoVisibility != .never {
                         songInfo(in: size)
                     }
@@ -794,6 +866,33 @@ private struct DesktopPreview: View {
             maxHeight: .infinity,
             alignment: songInfoAlignment)
         .padding(songInfoPadding(in: size))
+    }
+
+    private func lyricsPreview(in size: CGSize) -> some View {
+        let scale: CGFloat
+        switch model.lyricsSize {
+        case .small: scale = 0.80
+        case .standard: scale = 1.0
+        case .large: scale = 1.20
+        }
+        let lines: [(String, Double)] = [
+            ("City lights are fading", 0.30),
+            ("We keep driving on", 1.0),
+            ("Into the quiet dawn", 0.45),
+            ("Hold the wheel, hold on", 0.45),
+        ]
+        let alignment: HorizontalAlignment = model.lyricsPosition == .right ? .leading : .trailing
+        return VStack(alignment: alignment, spacing: 4 * scale) {
+            ForEach(lines.indices, id: \.self) { index in
+                Text(lines[index].0)
+                    .font(.system(size: 9.5 * scale, weight: .bold))
+                    .foregroundStyle(.white.opacity(lines[index].1))
+                    .lineLimit(1)
+            }
+        }
+        .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
+        .frame(width: size.width * 0.36,
+               alignment: model.lyricsPosition == .right ? .leading : .trailing)
     }
 
     private var textHorizontalAlignment: HorizontalAlignment {

@@ -46,6 +46,7 @@ final class OverlayContentView: NSView {
     private let playerLayer = AVPlayerLayer()
     private let titleLayer = CATextLayer()
     private let artistLayer = CATextLayer()
+    private let lyricsLayer = LyricsLayer()
     private let barLayer = CALayer()
     private let cornerLayer = CAShapeLayer()
 
@@ -69,6 +70,13 @@ final class OverlayContentView: NSView {
     private var songInfoVisibility = SongInfoVisibility.briefly
     private var songInfoPosition = SongInfoPosition.bottomLeft
     private var songInfoSize = SongInfoSize.standard
+    private var showLyrics = true
+    private var lyricsPosition = LyricsPosition.right
+    private var lyricsSize = SongInfoSize.standard
+    /// Whether the artwork makes room for a lyrics column. Kept across a song change
+    /// until the new song's lookup finishes, so the card doesn't bounce to the center
+    /// and back between two songs that both have lyrics.
+    private var reservesLyricsColumn = false
     private var backgroundMode = OverlayBackgroundMode.albumColors
     private var backgroundBlur: CGFloat = 0
     private var backgroundBrightness: CGFloat = 0
@@ -115,6 +123,7 @@ final class OverlayContentView: NSView {
 
         let savedTitleHidden = titleLayer.isHidden
         let savedArtistHidden = artistLayer.isHidden
+        let savedLyricsHidden = lyricsLayer.isHidden
         let savedCardHidden = cardLayer.isHidden
         let savedPlayerHidden = playerLayer.isHidden
         let savedCardContents = cardLayer.contents
@@ -123,6 +132,7 @@ final class OverlayContentView: NSView {
         CATransaction.setDisableActions(true)
         titleLayer.isHidden = true
         artistLayer.isHidden = true
+        lyricsLayer.isHidden = true
         if player != nil {
             if let videoFrame = currentVideoFrame() {
                 cardLayer.contents = videoFrame
@@ -137,6 +147,7 @@ final class OverlayContentView: NSView {
             CATransaction.setDisableActions(true)
             titleLayer.isHidden = savedTitleHidden
             artistLayer.isHidden = savedArtistHidden
+            lyricsLayer.isHidden = savedLyricsHidden
             cardLayer.isHidden = savedCardHidden
             playerLayer.isHidden = savedPlayerHidden
             cardLayer.contents = savedCardContents
@@ -191,6 +202,7 @@ final class OverlayContentView: NSView {
         configureText(artistLayer, color: NSColor(white: 1, alpha: 0.65))
         contentLayer.addSublayer(titleLayer)
         contentLayer.addSublayer(artistLayer)
+        contentLayer.addSublayer(lyricsLayer)
 
         // Always-on overlays, above the content, so they persist even when idle.
         barLayer.backgroundColor = NSColor.black.cgColor
@@ -246,12 +258,20 @@ final class OverlayContentView: NSView {
 
         // Centered card, sized to the media's aspect ratio inside a bounding box
         // (square for the cover, portrait for a Canvas video).
+        // With lyrics, the card moves to one side and the lyrics take the other.
+        let lyricsColumn = showLyrics && reservesLyricsColumn
         let maxH = b.height * 0.5
-        let maxW = b.width * 0.42
+        let maxW = b.width * (lyricsColumn ? 0.36 : 0.42)
         var cardW = min(maxW, maxH * cardAspect)
         var cardH = cardW / cardAspect
         if cardH > maxH { cardH = maxH; cardW = cardH * cardAspect }
-        let cardRect = CGRect(x: (b.width - cardW) / 2,
+        let cardCenterX: CGFloat
+        if lyricsColumn {
+            cardCenterX = b.width * (lyricsPosition == .right ? 0.29 : 0.71)
+        } else {
+            cardCenterX = b.width / 2
+        }
+        let cardRect = CGRect(x: cardCenterX - cardW / 2,
                               y: (b.height - cardH) / 2 + b.height * 0.02,
                               width: cardW, height: cardH)
         let minSide = min(cardW, cardH)
@@ -262,6 +282,7 @@ final class OverlayContentView: NSView {
         }
         cardShadowLayer.shadowRadius = minSide * 0.06
         cardShadowLayer.shadowOffset = CGSize(width: 0, height: -minSide * 0.02)
+
 
         // Title + artist, positioned and scaled according to the user's display choices.
         let margin = b.width * 0.045
@@ -322,6 +343,49 @@ final class OverlayContentView: NSView {
             y: artistY + artistHeight + gap,
             width: textWidth,
             height: titleHeight)
+
+        // Keep the lyrics clear of a corner title/artist block on the same side.
+        let songInfoRect: CGRect? =
+            songInfoVisibility == .never || songInfoPosition == .center
+            ? nil
+            : CGRect(x: textX, y: artistY, width: textWidth, height: blockHeight)
+        layoutLyrics(
+            in: b, alignedWith: cardRect, scale: s, avoiding: songInfoRect)
+    }
+
+    private func layoutLyrics(
+        in b: CGRect,
+        alignedWith card: CGRect,
+        scale: CGFloat,
+        avoiding songInfo: CGRect?
+    ) {
+        let sizeScale: CGFloat
+        switch lyricsSize {
+        case .small: sizeScale = 0.75
+        case .standard: sizeScale = 1.0
+        case .large: sizeScale = 1.25
+        }
+        let width = b.width * 0.40
+        let x = lyricsPosition == .right ? b.width * 0.53 : b.width * 0.07
+        // The column spans exactly the artwork's height, top to bottom.
+        var bottom = card.minY
+        var top = card.maxY
+        let column = CGRect(x: x, y: bottom, width: width, height: max(0, top - bottom))
+        if let songInfo, songInfo.intersects(column) {
+            let spacing = b.height * 0.03
+            if songInfo.midY > column.midY {
+                top = min(top, songInfo.minY - spacing)
+            } else {
+                bottom = max(bottom, songInfo.maxY + spacing)
+            }
+        }
+        lyricsLayer.frame = CGRect(x: x, y: bottom, width: width, height: max(0, top - bottom))
+        lyricsLayer.contentsScale = scale
+        lyricsLayer.configure(
+            fontSize: max(16, b.height * 0.036 * sizeScale),
+            alignment: lyricsPosition == .right ? .left : .right)
+        lyricsLayer.relayout()
+        lyricsLayer.isHidden = !(showLyrics && lyricsLayer.hasLyrics)
     }
 
     private func applyFont(_ layer: CATextLayer, size: CGFloat, weight: NSFont.Weight, scale: CGFloat) {
@@ -355,6 +419,9 @@ final class OverlayContentView: NSView {
         let shouldSlide = !wasHidden && isNewTrack
         // Preserve the complete old scene underneath the incoming one.
         let outgoing = shouldSlide ? snapshotScene() : nil
+        if lyricsLayer.trackID != track.id {
+            clearLyricsKeepingLayout()
+        }
 
         let base = ColorExtractor.vibrant(from: cover)
         currentBaseColor = base
@@ -544,6 +611,7 @@ final class OverlayContentView: NSView {
             (playerLayer, 1.10),
             (titleLayer, 1.18),
             (artistLayer, 1.15),
+            (lyricsLayer, 1.22),
         ]
         for (foreground, depth) in incomingLayers {
             let incoming = CABasicAnimation(keyPath: "position.x")
@@ -615,6 +683,7 @@ final class OverlayContentView: NSView {
 
     func setSongInfoVisibility(_ visibility: SongInfoVisibility) {
         songInfoVisibility = visibility
+        needsLayout = true   // the lyrics column avoids visible song info
         guard !isIdle else { return }
         applySongInfoVisibility()
     }
@@ -629,6 +698,71 @@ final class OverlayContentView: NSView {
         songInfoSize = size
         needsLayout = true
         layoutSubtreeIfNeeded()
+    }
+
+    // MARK: - Lyrics
+
+    /// Shows a track's synced lyrics, or nil once a lookup found none. The card glides
+    /// aside (or back to the center) when the layout changes.
+    func setLyrics(_ lyrics: Lyrics?) {
+        let reserve = lyrics != nil
+        lyricsLayer.setLyrics(lyrics)
+        setLyricsColumn(reserve)
+    }
+
+    /// A new song started: drop the old lines but keep the layout until its lookup ends.
+    func clearLyricsKeepingLayout() {
+        guard lyricsLayer.hasLyrics else { return }
+        lyricsLayer.setLyrics(nil)
+        needsLayout = true
+    }
+
+    var lyricsTrackID: String? { lyricsLayer.trackID }
+
+    func setLyricsLine(_ index: Int?, animated: Bool) {
+        lyricsLayer.setActiveIndex(index, animated: animated && !contentLayer.isHidden)
+    }
+
+    func setLyricsOptions(show: Bool, position: LyricsPosition, size: SongInfoSize) {
+        let changed = show != showLyrics || position != lyricsPosition
+        showLyrics = show
+        lyricsPosition = position
+        lyricsSize = size
+        if changed {
+            glideCard { self.layoutSubtreeIfNeeded() }
+        } else {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func setLyricsColumn(_ reserve: Bool) {
+        guard reserve != reservesLyricsColumn else {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+            return
+        }
+        reservesLyricsColumn = reserve
+        glideCard { self.layoutSubtreeIfNeeded() }
+    }
+
+    /// Re-lays out, then springs the artwork from where it was to its new place.
+    private func glideCard(_ relayout: () -> Void) {
+        let cards: [CALayer] = [cardShadowLayer, cardLayer, playerLayer]
+        let before = cards.map { ($0.presentation() ?? $0).position }
+        needsLayout = true
+        relayout()
+        guard !contentLayer.isHidden, !isIdle else { return }
+        for (card, from) in zip(cards, before) where from != card.position {
+            let spring = CASpringAnimation(keyPath: "position")
+            spring.fromValue = NSValue(point: from)
+            spring.toValue = NSValue(point: card.position)
+            spring.mass = 1
+            spring.stiffness = 90
+            spring.damping = 17
+            spring.duration = spring.settlingDuration
+            card.add(spring, forKey: "lyrics-glide")
+        }
     }
 
     func revealSongInfo() {

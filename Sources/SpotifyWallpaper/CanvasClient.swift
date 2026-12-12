@@ -60,13 +60,33 @@ final class CanvasClient {
     func fetchCanvasURL(trackURI: String, completion: @escaping (URL?) -> Void) {
         // AppleScript gives us "spotify:track:..." which is exactly the entity URI needed.
         guard trackURI.hasPrefix("spotify:track:") else { completion(nil); return }
-        accessToken { [weak self] token in
+        withAccessToken { [weak self] token in
             guard let self, let token else { completion(nil); return }
             self.requestCanvas(trackURI: trackURI, token: token, completion: completion)
         }
     }
 
     // MARK: - Web access token (TOTP handshake)
+
+    private var tokenWaiters: [(String?) -> Void] = []
+
+    /// The shared web token (Canvas and lyrics both use it). Requests are coalesced on
+    /// the main queue so simultaneous callers trigger a single handshake. Calls back on
+    /// the main queue.
+    func withAccessToken(_ completion: @escaping (String?) -> Void) {
+        DispatchQueue.main.async { [self] in
+            tokenWaiters.append(completion)
+            guard tokenWaiters.count == 1 else { return }
+            accessToken { [weak self] token in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let waiters = self.tokenWaiters
+                    self.tokenWaiters = []
+                    waiters.forEach { $0(token) }
+                }
+            }
+        }
+    }
 
     private func accessToken(_ completion: @escaping (String?) -> Void) {
         if let cachedToken, Date() < tokenExpiry {

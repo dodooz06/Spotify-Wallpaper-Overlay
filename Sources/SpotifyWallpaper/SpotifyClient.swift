@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 
 struct NowPlaying: Equatable {
     let id: String
@@ -6,10 +7,20 @@ struct NowPlaying: Equatable {
     let artist: String
     let album: String
     let artworkURL: String
+    /// Track length in milliseconds; 0 when Spotify doesn't report it.
+    let durationMs: Int
+}
+
+/// Where playback was, and when that was read, so the position can be extrapolated.
+struct PlaybackPosition {
+    /// Seconds from the start of the track.
+    let seconds: Double
+    /// `CACurrentMediaTime()`-style host time of the reading.
+    let hostTime: CFTimeInterval
 }
 
 enum SpotifyPlaybackProbe {
-    case playing(trackID: String)
+    case playing(trackID: String, position: PlaybackPosition?)
     case stopped
     case unavailable
 }
@@ -37,7 +48,10 @@ final class SpotifyClient {
     if not spotifyRunning then return "stopped"
     tell application "Spotify"
         if player state is not playing then return "stopped"
-        return "playing" & linefeed & (id of current track)
+        -- Milliseconds as an integer: a real would be formatted with the user's
+        -- locale decimal separator.
+        set positionMs to (round ((player position) * 1000))
+        return "playing" & linefeed & (id of current track) & linefeed & positionMs
     end tell
     """
 
@@ -55,8 +69,9 @@ final class SpotifyClient {
         set trackArtist to artist of current track
         set trackAlbum to album of current track
         set artURL to artwork url of current track
+        set trackDuration to duration of current track
     end tell
-    return trackId & linefeed & trackName & linefeed & trackArtist & linefeed & trackAlbum & linefeed & artURL
+    return trackId & linefeed & trackName & linefeed & trackArtist & linefeed & trackAlbum & linefeed & artURL & linefeed & trackDuration
     """
 
     func probe(completion: @escaping (SpotifyPlaybackProbe) -> Void) {
@@ -72,6 +87,7 @@ final class SpotifyClient {
                 return
             }
             let output = apple.executeAndReturnError(&error)
+            let readAt = CACurrentMediaTime()
             guard error == nil else {
                 DispatchQueue.main.async { completion(.unavailable) }
                 return
@@ -80,7 +96,12 @@ final class SpotifyClient {
             let parts = (output.stringValue ?? "").components(separatedBy: "\n")
             let result: SpotifyPlaybackProbe
             if parts.first == "playing", parts.count >= 2, !parts[1].isEmpty {
-                result = .playing(trackID: parts[1])
+                let position = parts.count >= 3
+                    ? Double(parts[2]).map {
+                        PlaybackPosition(seconds: $0 / 1000, hostTime: readAt)
+                    }
+                    : nil
+                result = .playing(trackID: parts[1], position: position)
             } else {
                 result = .stopped
             }
@@ -94,7 +115,14 @@ final class SpotifyClient {
         case "Playing":
             guard let trackID = notification.userInfo?["Track ID"] as? String,
                   !trackID.isEmpty else { return nil }
-            return .playing(trackID: trackID)
+            // Spotify includes the position (seconds) with each state change.
+            let position = (notification.userInfo?["Playback Position"] as? NSNumber)
+                .map {
+                    PlaybackPosition(
+                        seconds: $0.doubleValue,
+                        hostTime: CACurrentMediaTime())
+                }
+            return .playing(trackID: trackID, position: position)
         case "Paused", "Stopped":
             return .stopped
         default:
@@ -121,6 +149,7 @@ final class SpotifyClient {
                           title: parts[1],
                           artist: parts[2],
                           album: parts[3],
-                          artworkURL: parts[4])
+                          artworkURL: parts[4],
+                          durationMs: parts.count >= 6 ? Int(parts[5]) ?? 0 : 0)
     }
 }

@@ -33,6 +33,14 @@ enum SongInfoSize: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+/// Which side of the desktop the lyrics column takes; the artwork moves to the other.
+enum LyricsPosition: String, CaseIterable, Identifiable {
+    case right
+    case left
+
+    var id: Self { self }
+}
+
 enum DesktopFrameMode: String, CaseIterable, Identifiable {
     case always
     case never
@@ -66,6 +74,9 @@ enum Settings {
     private static let songInfoPositionKey = "songInfoPosition"
     private static let songInfoSizeKey = "songInfoSize"
     private static let clickToRevealSongInfoKey = "clickToRevealSongInfo"
+    private static let showLyricsKey = "showLyrics"
+    private static let lyricsPositionKey = "lyricsPosition"
+    private static let lyricsSizeKey = "lyricsSize"
     private static let backgroundModeKey = "backgroundMode"
     private static let backgroundBlurKey = "backgroundBlur"
     private static let backgroundBrightnessKey = "backgroundBrightness"
@@ -183,6 +194,23 @@ enum Settings {
     static var clickToRevealSongInfo: Bool {
         get { UserDefaults.standard.bool(forKey: clickToRevealSongInfoKey) }
         set { UserDefaults.standard.set(newValue, forKey: clickToRevealSongInfoKey) }
+    }
+
+    /// Synced lyrics beside the artwork. On by default; tracks without synced lyrics
+    /// keep the centered layout.
+    static var showLyrics: Bool {
+        get { boolOrTrue(showLyricsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: showLyricsKey) }
+    }
+
+    static var lyricsPosition: LyricsPosition {
+        get { rawValue(lyricsPositionKey, default: LyricsPosition.right) }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: lyricsPositionKey) }
+    }
+
+    static var lyricsSize: SongInfoSize {
+        get { rawValue(lyricsSizeKey, default: SongInfoSize.standard) }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: lyricsSizeKey) }
     }
 
     static var backgroundMode: OverlayBackgroundMode {

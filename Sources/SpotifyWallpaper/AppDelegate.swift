@@ -12,6 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let spotify = SpotifyClient()
     private let overlay = OverlayController()
     private let canvas = CanvasClient()
+    private lazy var lyricsClient = LyricsClient { [canvas] completion in
+        canvas.withAccessToken(completion)
+    }
     private let wallpaperBaker = WallpaperBaker()
     private let session = URLSession(configuration: .default)
     private var timer: Timer?
@@ -27,6 +30,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var playbackEventGeneration = 0
     private let artworkCache = NSCache<NSString, NSImage>()
     private var pendingCanvas: (trackID: String, url: URL)?
+
+    // Lyrics: the latest lookup (lyrics nil = the song has none), which track the
+    // overlay is showing them for, and where playback was at a known moment.
+    private var lyricsResult: (trackID: String, lyrics: Lyrics?)?
+    private var lyricsInFlight: String?
+    private var appliedLyricsTrackID: String?
+    private var positionAnchor: (trackID: String, position: PlaybackPosition)?
+    private var lyricsTimer: Timer?
+    /// Lines switch this much early so the glide lands as the singer starts the line.
+    private let lyricsLead: Double = 0.2
 
     // A lightweight state/id probe. Metadata, artwork and Canvas only load on change.
     private let pollInterval: TimeInterval = 0.5
@@ -62,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.songInfoPosition = Settings.songInfoPosition
         model.songInfoSize = Settings.songInfoSize
         model.clickToRevealSongInfo = Settings.clickToRevealSongInfo
+        model.showLyrics = Settings.showLyrics
+        model.lyricsPosition = Settings.lyricsPosition
+        model.lyricsSize = Settings.lyricsSize
         model.backgroundMode = Settings.backgroundMode
         model.backgroundBlur = Settings.backgroundBlur
         model.backgroundBrightness = Settings.backgroundBrightness
@@ -108,6 +124,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.setClickToRevealSongInfo = { [weak self] on in
             self?.applyClickToRevealSongInfo(on)
         }
+        model.setShowLyrics = { [weak self] on in
+            self?.applyShowLyrics(on)
+        }
+        model.setLyricsPosition = { [weak self] position in
+            self?.applyLyricsPosition(position)
+        }
+        model.setLyricsSize = { [weak self] size in
+            self?.applyLyricsSize(size)
+        }
         model.setBackgroundMode = { [weak self] mode in
             self?.applyBackgroundMode(mode)
         }
@@ -148,6 +173,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.setSongInfoVisibility(model.songInfoVisibility)
         overlay.setSongInfoPosition(model.songInfoPosition)
         overlay.setSongInfoSize(model.songInfoSize)
+        overlay.setLyricsOptions(
+            show: model.showLyrics,
+            position: model.lyricsPosition,
+            size: model.lyricsSize)
         overlay.setCustomBackgroundImage(model.customBackgroundImage)
         overlay.setBackgroundEffects(
             blur: model.backgroundBlur,
@@ -187,6 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isShuttingDown else { return }
         isShuttingDown = true
         timer?.invalidate()
+        lyricsTimer?.invalidate()
         pendingWallpaperBake?.cancel()
         pendingIdleRetreat?.cancel()
         if let desktopClickMonitor {
@@ -401,6 +431,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.clickToRevealSongInfo = on
     }
 
+    private func applyShowLyrics(_ on: Bool) {
+        Settings.showLyrics = on
+        model.showLyrics = on
+        overlay.setLyricsOptions(
+            show: on, position: model.lyricsPosition, size: model.lyricsSize)
+        if on, !isIdle, let track = lastTrack, track.id == currentTrackID {
+            ensureLyrics(for: track)
+        }
+    }
+
+    private func applyLyricsPosition(_ position: LyricsPosition) {
+        Settings.lyricsPosition = position
+        model.lyricsPosition = position
+        overlay.setLyricsOptions(
+            show: model.showLyrics, position: position, size: model.lyricsSize)
+        scheduleWallpaperBake()
+    }
+
+    private func applyLyricsSize(_ size: SongInfoSize) {
+        Settings.lyricsSize = size
+        model.lyricsSize = size
+        overlay.setLyricsOptions(
+            show: model.showLyrics, position: model.lyricsPosition, size: size)
+    }
+
     private func applyBackgroundMode(_ mode: OverlayBackgroundMode) {
         Settings.backgroundMode = mode
         model.backgroundMode = mode
@@ -582,6 +637,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.model.isLoggedIn = Credentials.hasStoredCookie()
             guard success else { return }
             self.canvas.resetToken()   // re-authenticate with the new cookie
+            // Spotify's own lyrics need the login, so look again.
+            if self.lyricsResult?.lyrics == nil {
+                self.lyricsResult = nil
+                if let track = self.lastTrack, !self.isIdle {
+                    self.ensureLyrics(for: track)
+                }
+            }
             self.currentTrackID = nil  // force the current track to reload its Canvas
             self.poll()
         }
@@ -595,6 +657,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+
+        let lyricsTimer = Timer(timeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
+            self?.tickLyrics()
+        }
+        RunLoop.main.add(lyricsTimer, forMode: .common)
+        self.lyricsTimer = lyricsTimer
         poll()
     }
 
@@ -745,8 +813,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(_ result: SpotifyPlaybackProbe) {
         switch result {
-        case .playing(let trackID):
+        case .playing(let trackID, let position):
             handlePlaying(trackID: trackID)
+            if let position {
+                updatePosition(position, trackID: trackID)
+            }
         case .stopped:
             handleStopped()
         case .unavailable:
@@ -760,6 +831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !isIdle {
             isIdle = true
             currentTrackID = nil     // so playback resumes with a fresh reveal
+            positionAnchor = nil
             pendingCanvas = nil
             pendingWallpaperBake?.cancel()
             pendingWallpaperBake = nil
@@ -784,6 +856,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 cover: cover,
                 canvasURL: model.mediaDisplayMode == .canvasWhenAvailable
                     ? lastCanvasURL : nil)
+            ensureLyrics(for: track)
+            applyLyrics()
             scheduleWallpaperBake()
             return
         }
@@ -803,6 +877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func loadMedia(for np: NowPlaying) {
+        ensureLyrics(for: np)
         guard let art = URL(string: np.artworkURL) else {
             currentTrackID = nil
             return
@@ -847,7 +922,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cover: cover,
             canvasURL: model.mediaDisplayMode == .canvasWhenAvailable
                 ? canvasURL : nil)
+        applyLyrics()
         scheduleWallpaperBake()
+    }
+
+    // MARK: - Lyrics
+
+    /// Looks up the track's lyrics unless that lookup already happened or is running.
+    private func ensureLyrics(for track: NowPlaying) {
+        guard model.showLyrics,
+              lyricsResult?.trackID != track.id,
+              lyricsInFlight != track.id else { return }
+        lyricsInFlight = track.id
+        model.lyricsStatus = "Looking for lyrics…"
+        lyricsClient.fetch(for: track) { [weak self] lyrics in
+            guard let self else { return }
+            if self.lyricsInFlight == track.id { self.lyricsInFlight = nil }
+            guard track.id == self.currentTrackID || track.id == self.lastTrack?.id else {
+                return
+            }
+            self.lyricsResult = (track.id, lyrics)
+            self.appliedLyricsTrackID = nil
+            switch lyrics?.source {
+            case .spotify: self.model.lyricsStatus = "Showing lyrics from Spotify"
+            case .lrclib: self.model.lyricsStatus = "Showing lyrics from LRCLIB"
+            case nil: self.model.lyricsStatus = "No synced lyrics for this song"
+            }
+            self.applyLyrics()
+        }
+    }
+
+    /// Hands the lookup to the overlay once the same track is on screen, so lyrics
+    /// never appear over the previous song's artwork.
+    private func applyLyrics() {
+        guard let result = lyricsResult,
+              result.trackID == currentTrackID,
+              result.trackID == lastTrack?.id,
+              appliedLyricsTrackID != result.trackID else { return }
+        appliedLyricsTrackID = result.trackID
+        overlay.setLyrics(result.lyrics)
+        tickLyrics(animated: false)
+    }
+
+    /// Small differences are drift from reading latency and are eased in; a big one is a
+    /// seek and is taken as is.
+    private func updatePosition(_ reading: PlaybackPosition, trackID: String) {
+        guard let anchor = positionAnchor, anchor.trackID == trackID else {
+            positionAnchor = (trackID, reading)
+            return
+        }
+        let predicted = anchor.position.seconds +
+            (reading.hostTime - anchor.position.hostTime)
+        let drift = reading.seconds - predicted
+        let seconds = abs(drift) > 0.4 ? reading.seconds : predicted + drift * 0.3
+        positionAnchor = (trackID, PlaybackPosition(
+            seconds: seconds, hostTime: reading.hostTime))
+    }
+
+    private func tickLyrics() { tickLyrics(animated: true) }
+
+    private func tickLyrics(animated: Bool) {
+        guard model.showLyrics, !isIdle,
+              let trackID = currentTrackID,
+              appliedLyricsTrackID == trackID,
+              let lyrics = lyricsResult?.lyrics, lyrics.trackID == trackID,
+              let anchor = positionAnchor, anchor.trackID == trackID else { return }
+        let position = anchor.position.seconds +
+            (CACurrentMediaTime() - anchor.position.hostTime) + lyricsLead
+        overlay.setLyricsLine(lyrics.lineIndex(at: position), animated: animated)
     }
 }
 
