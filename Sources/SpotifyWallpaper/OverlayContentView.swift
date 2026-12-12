@@ -46,6 +46,8 @@ final class OverlayContentView: NSView {
     private let playerLayer = AVPlayerLayer()
     private let titleLayer = CATextLayer()
     private let artistLayer = CATextLayer()
+    /// Pre-blurred, dimmed cover shown above everything in contentLayer while paused.
+    private let pausedLayer = CALayer()
     private let barLayer = CALayer()
     private let cornerLayer = CAShapeLayer()
 
@@ -76,6 +78,16 @@ final class OverlayContentView: NSView {
     private var visibilityGeneration = 0
     private var textHideWorkItem: DispatchWorkItem?
     private var currentBaseColor: NSColor?
+    /// The cover of the track on screen, kept so playback can pause onto it.
+    private var lastCover: NSImage?
+    private var isPaused = false
+    /// Invalidates in-flight paused / idle fade completions.
+    private var pauseToken = 0
+    /// One blurred render per cover, shared by every display's view.
+    private static var blurCache: (source: NSImage, image: CGImage)?
+    private static let blurContext = CIContext()
+
+    var isShowingPausedArtwork: Bool { isPaused }
 
     var hasVisibleContent: Bool { !contentLayer.isHidden }
 
@@ -192,6 +204,12 @@ final class OverlayContentView: NSView {
         contentLayer.addSublayer(titleLayer)
         contentLayer.addSublayer(artistLayer)
 
+        pausedLayer.contentsGravity = .resizeAspectFill
+        pausedLayer.masksToBounds = true
+        pausedLayer.opacity = 0
+        pausedLayer.isHidden = true
+        contentLayer.addSublayer(pausedLayer)
+
         // Always-on overlays, above the content, so they persist even when idle.
         barLayer.backgroundColor = NSColor.black.cgColor
         root.addSublayer(barLayer)
@@ -225,6 +243,8 @@ final class OverlayContentView: NSView {
 
         contentLayer.frame = b
         gradientLayer.frame = b
+        pausedLayer.frame = b
+        pausedLayer.contentsScale = s
         let backgroundBleed = backgroundBlur * 2
         backgroundImageLayer.frame = b.insetBy(
             dx: -backgroundBleed,
@@ -335,10 +355,19 @@ final class OverlayContentView: NSView {
 
     func update(track: NowPlaying, cover: NSImage, canvasURL: URL?) {
         let wasIdle = isIdle
+        let resumingFromPause = isPaused
         let isNewTrack = track.id != shownTrackID
         let revealWholeOverlay =
+            !resumingFromPause &&
             hideWhenIdle && desktopFrameMode == .whenPlaying &&
             (wasIdle || layer?.isHidden == true)
+        lastCover = cover
+        isPaused = false
+        pauseToken += 1
+        if !resumingFromPause {
+            cancelIdleFade()
+            resetPausedLayer()
+        }
         isIdle = false
         layer?.isHidden = false
         applyFrameVisibility()
@@ -352,7 +381,7 @@ final class OverlayContentView: NSView {
         }
 
         let wasHidden = contentLayer.isHidden || (wasIdle && hideWhenIdle)
-        let shouldSlide = !wasHidden && isNewTrack
+        let shouldSlide = !wasHidden && isNewTrack && !resumingFromPause
         // Preserve the complete old scene underneath the incoming one.
         let outgoing = shouldSlide ? snapshotScene() : nil
 
@@ -386,8 +415,11 @@ final class OverlayContentView: NSView {
 
         shownTrackID = track.id
         contentLayer.isHidden = false
-        if wasIdle || isNewTrack {
+        if wasIdle || isNewTrack || resumingFromPause {
             applySongInfoVisibility()
+        }
+        if resumingFromPause {
+            fadeOutPausedLayer()
         }
         // First appearance / resuming from idle gets the circular fill; a song switch
         // slides old→off and new→in; a Canvas upgrade of the same track gets nothing.
@@ -615,7 +647,7 @@ final class OverlayContentView: NSView {
 
     func setSongInfoVisibility(_ visibility: SongInfoVisibility) {
         songInfoVisibility = visibility
-        guard !isIdle else { return }
+        guard !isIdle, !isPaused else { return }
         applySongInfoVisibility()
     }
 
@@ -632,13 +664,16 @@ final class OverlayContentView: NSView {
     }
 
     func revealSongInfo() {
-        guard !isIdle, songInfoVisibility != .always else { return }
+        guard !isIdle, !isPaused, songInfoVisibility != .always else { return }
         showTextTemporarily()
     }
 
     /// Nothing playing: either retreat the whole overlay into the bottom-left corner or
     /// hide only the content and leave the black bar + corners visible.
     func showIdle() {
+        let wasPaused = isPaused
+        isPaused = false
+        pauseToken += 1
         isIdle = true
         visibilityGeneration += 1
         textHideWorkItem?.cancel()
@@ -647,11 +682,168 @@ final class OverlayContentView: NSView {
         shownTrackID = nil
         if hideWhenIdle {
             hideIdleLayers(animated: true)
+        } else if wasPaused {
+            fadeOutContentForIdle()
         } else {
             contentLayer.isHidden = true
             stopCanvas()
             applyFrameVisibility()
         }
+    }
+
+    // MARK: - Paused artwork
+
+    /// Cross-fades from the live scene to the blurred, dimmed cover and then drops
+    /// everything that animates, so the paused screen costs nothing.
+    func showPausedArtwork() {
+        guard !isPaused, !contentLayer.isHidden, let cover = lastCover,
+              let blurred = Self.blurredArtwork(from: cover) else { return }
+        isPaused = true
+        pauseToken += 1
+        let token = pauseToken
+        textHideWorkItem?.cancel()
+        textHideWorkItem = nil
+        titleLayer.removeAnimation(forKey: "delayed-text-fade")
+        artistLayer.removeAnimation(forKey: "delayed-text-fade")
+        applyFrameVisibility()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pausedLayer.removeAllAnimations()
+        pausedLayer.contents = blurred
+        pausedLayer.frame = bounds
+        pausedLayer.contentsScale = scale
+        pausedLayer.opacity = 1
+        pausedLayer.isHidden = false
+        CATransaction.commit()
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 1.0
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.isPaused, self.pauseToken == token else { return }
+            self.stopCanvas()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.cardLayer.removeAnimation(forKey: "kenburns")
+            self.gradientLayer.removeAnimation(forKey: "drift")
+            self.titleLayer.opacity = 0
+            self.artistLayer.opacity = 0
+            CATransaction.commit()
+        }
+        pausedLayer.add(fade, forKey: "paused-fade")
+        CATransaction.commit()
+    }
+
+    /// Fades the paused cover away to reveal the sharp scene built underneath it.
+    private func fadeOutPausedLayer() {
+        let token = pauseToken
+        let from = pausedLayer.presentation()?.opacity ?? 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pausedLayer.removeAllAnimations()
+        pausedLayer.opacity = 0
+        CATransaction.commit()
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = 0
+        fade.duration = 0.8
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, !self.isPaused, self.pauseToken == token else { return }
+            self.pausedLayer.isHidden = true
+            self.pausedLayer.contents = nil
+        }
+        pausedLayer.add(fade, forKey: "paused-fade")
+        CATransaction.commit()
+    }
+
+    /// Paused → idle without the retreat animation: fade the whole content out.
+    private func fadeOutContentForIdle() {
+        let token = pauseToken
+        let from = contentLayer.presentation()?.opacity ?? 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.opacity = 0
+        CATransaction.commit()
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = 0
+        fade.duration = 1.0
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.isIdle, !self.isPaused,
+                  self.pauseToken == token else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.contentLayer.isHidden = true
+            self.contentLayer.opacity = 1
+            CATransaction.commit()
+            self.resetPausedLayer()
+            self.stopCanvas()
+            self.applyFrameVisibility()
+        }
+        contentLayer.add(fade, forKey: "idle-fade")
+        CATransaction.commit()
+    }
+
+    /// Undoes an in-flight paused → idle fade (a new track arrived meanwhile).
+    private func cancelIdleFade() {
+        guard contentLayer.animation(forKey: "idle-fade") != nil ||
+                contentLayer.opacity != 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.removeAnimation(forKey: "idle-fade")
+        contentLayer.opacity = 1
+        CATransaction.commit()
+    }
+
+    private func resetPausedLayer() {
+        guard !pausedLayer.isHidden || pausedLayer.contents != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pausedLayer.removeAllAnimations()
+        pausedLayer.opacity = 0
+        pausedLayer.isHidden = true
+        pausedLayer.contents = nil
+        CATransaction.commit()
+    }
+
+    /// Blurs the cover once (small, soft, slightly dimmed) and caches the result.
+    private static func blurredArtwork(from cover: NSImage) -> CGImage? {
+        if let cached = blurCache, cached.source === cover { return cached.image }
+        guard let cg = cover.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else { return nil }
+        var input = CIImage(cgImage: cg)
+        let longest = CGFloat(max(cg.width, cg.height))
+        if longest > 600 {
+            let factor = 600 / longest
+            input = input.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+        }
+        let extent = input.extent
+        let output = input
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: 14)
+            .cropped(to: extent)
+            // Exposure dims whites too, which a brightness offset barely touches.
+            .applyingFilter("CIExposureAdjust", parameters: [
+                kCIInputEVKey: -0.7,
+            ])
+            .applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 1.1,
+            ])
+        guard let image = blurContext.createCGImage(output, from: extent) else {
+            return nil
+        }
+        blurCache = (cover, image)
+        return image
     }
 
     func setHideWhenIdle(
@@ -660,6 +852,7 @@ final class OverlayContentView: NSView {
         animated: Bool
     ) {
         hideWhenIdle = enabled
+        if isPaused { return }   // the flag only matters once the paused cover ends
         isIdle = currentlyIdle
         visibilityGeneration += 1
 
@@ -699,7 +892,7 @@ final class OverlayContentView: NSView {
         case .never:
             visible = false
         case .whenPlaying:
-            visible = !isIdle
+            visible = !isIdle || isPaused
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -788,6 +981,7 @@ final class OverlayContentView: NSView {
             target.mask = nil
             contentLayer.isHidden = true
             root.isHidden = hidesWholeOverlay
+            resetPausedLayer()
         }
     }
 
@@ -870,6 +1064,7 @@ final class OverlayContentView: NSView {
             self.contentLayer.isHidden = true
             target.isHidden = true
             self.stopCanvas()
+            self.resetPausedLayer()
         }
         mask.add(retreat, forKey: "retreat")
         CATransaction.commit()

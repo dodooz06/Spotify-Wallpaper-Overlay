@@ -43,6 +43,16 @@ final class OverlayController {
         windows.forEach { $0.orderFrontRegardless() }
     }
 
+    /// True while any display shows the blurred paused cover.
+    var isShowingPausedArtwork: Bool {
+        windows.contains { $0.overlayView.isShowingPausedArtwork }
+    }
+
+    /// Playback stopped: every display fades to the blurred cover of the current track.
+    func showPausedArtwork() {
+        windows.forEach { $0.overlayView.showPausedArtwork() }
+    }
+
     func update(track: NowPlaying, cover: NSImage, canvasURL: URL?) {
         isIdle = false
         for window in windows {

@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var pendingWallpaperBake: DispatchWorkItem?
     private var pendingIdleRetreat: DispatchWorkItem?
+    private var pendingPausedTimeout: DispatchWorkItem?
     private var standInGeneration = 0
     private var signalSources: [DispatchSourceSignal] = []
     private var desktopClickMonitor: Any?
@@ -38,7 +39,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastTrack: NowPlaying?
     private var lastCover: NSImage?
     private var lastCanvasURL: URL?
+    /// True while idle (`isIdle` stays true too).
     private var isIdle = false
+    /// Idle with the blurred cover still on screen instead of the wallpaper.
+    private var isPaused = false
+    private var pausedSince: Date?
 
     private let model = AppModel()
     private var loginController: SpotifyLoginController?
@@ -53,6 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.showDockIcon = Settings.showDockIcon
         model.bakeInMissionControl = Settings.bakeInMissionControl
         model.hideOverlayWhenIdle = Settings.hideOverlayWhenIdle
+        model.idleBehavior = Settings.idleBehavior
+        model.idleArtworkDuration = Settings.idleArtworkDuration
         model.desktopFrameMode = Settings.desktopFrameMode
         model.showDesktopFrameOnSecondaryDisplays =
             Settings.showDesktopFrameOnSecondaryDisplays
@@ -83,6 +90,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.setHideOverlayWhenIdle = { [weak self] on in
             self?.applyHideOverlayWhenIdle(on)
+        }
+        model.setIdleBehavior = { [weak self] behavior in
+            self?.applyIdleBehavior(behavior)
+        }
+        model.setIdleArtworkDuration = { [weak self] duration in
+            self?.applyIdleArtworkDuration(duration)
         }
         model.setDesktopFrameMode = { [weak self] mode in
             self?.applyDesktopFrameMode(mode)
@@ -189,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timer?.invalidate()
         pendingWallpaperBake?.cancel()
         pendingIdleRetreat?.cancel()
+        pendingPausedTimeout?.cancel()
         if let desktopClickMonitor {
             NSEvent.removeMonitor(desktopClickMonitor)
             self.desktopClickMonitor = nil
@@ -305,7 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingIdleRetreat?.cancel()
             pendingIdleRetreat = nil
             wallpaperBaker.restore()
-            if isIdle {
+            // Paused artwork stays on screen; only the baked copy goes.
+            if isIdle, !isPaused {
                 overlay.showIdle()
             }
         }
@@ -315,6 +330,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Settings.hideOverlayWhenIdle = on
         model.hideOverlayWhenIdle = on
         overlay.setHideWhenIdle(on)
+    }
+
+    private func applyIdleBehavior(_ behavior: IdleBehavior) {
+        Settings.idleBehavior = behavior
+        model.idleBehavior = behavior
+        // Blurred artwork while already idle with the wallpaper waits for the next stop.
+        if behavior == .wallpaper, isPaused {
+            endPausedState()
+            beginIdleTransition()
+        }
+    }
+
+    private func applyIdleArtworkDuration(_ duration: IdleArtworkDuration) {
+        Settings.idleArtworkDuration = duration
+        model.idleArtworkDuration = duration
+        if isPaused { schedulePausedTimeout() }
     }
 
     private func applyDesktopFrameMode(_ mode: DesktopFrameMode) {
@@ -617,7 +648,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshDesktopBackgroundPreview()
             refreshDesktopBackgroundWhenRestored()
         }
-        if isIdle {
+        if isPaused, let track = lastTrack, let cover = lastCover {
+            overlay.update(track: track, cover: cover, canvasURL: nil)
+            overlay.showPausedArtwork()
+            scheduleWallpaperBake(delay: 1.5)
+        } else if isIdle {
             overlay.showIdle()
         } else if let track = lastTrack, let cover = lastCover {
             overlay.update(
@@ -640,14 +675,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Wallpaper changes are tied to playback/content changes, never Mission Control.
     /// The short delay lets the overlay finish its reveal before it is snapshotted.
-    private func scheduleWallpaperBake() {
+    private func scheduleWallpaperBake(delay: TimeInterval = 1.0) {
         pendingWallpaperBake?.cancel()
-        guard model.bakeInMissionControl, !isIdle else { return }
+        guard model.bakeInMissionControl, !isIdle || isPaused else { return }
 
         let work = DispatchWorkItem { [weak self] in
             guard let self,
                   self.model.bakeInMissionControl,
-                  !self.isIdle else { return }
+                  !self.isIdle || self.isPaused else { return }
             // Last chance to capture the real wallpaper for the idle stand-in.
             if !self.wallpaperBaker.isBaked {
                 self.overlay.refreshDesktopWallpapers()
@@ -656,7 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.pendingWallpaperBake = nil
         }
         pendingWallpaperBake = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// WallpaperAgent takes a moment to redraw the original after a restore, so a
@@ -699,7 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isIdle else { return }
+            guard let self, self.isIdle, !self.isPaused else { return }
             if self.model.backgroundMode == .desktopWallpaper {
                 self.overlay.refreshDesktopWallpapers()
                 self.refreshDesktopBackgroundPreview()
@@ -756,20 +791,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleStopped() {
-        setStatus("Spotify not playing")
+        if isPaused, let track = lastTrack {
+            setStatus("Paused — \(track.title)")
+        } else {
+            setStatus("Spotify not playing")
+        }
         if !isIdle {
             isIdle = true
             currentTrackID = nil     // so playback resumes with a fresh reveal
             pendingCanvas = nil
             pendingWallpaperBake?.cancel()
             pendingWallpaperBake = nil
-            beginIdleTransition()
+            if model.idleBehavior == .blurredArtwork, lastCover != nil {
+                beginPausedState()
+            } else {
+                beginIdleTransition()
+            }
         }
+    }
+
+    /// Keeps the blurred cover on screen instead of restoring the wallpaper. Falls back
+    /// to the normal idle behaviour when the overlay has no cover to show.
+    private func beginPausedState() {
+        pendingIdleRetreat?.cancel()
+        pendingIdleRetreat = nil
+        overlay.showPausedArtwork()
+        guard overlay.isShowingPausedArtwork else {
+            beginIdleTransition()
+            return
+        }
+        isPaused = true
+        pausedSince = Date()
+        if let track = lastTrack { setStatus("Paused — \(track.title)") }
+        // Mission Control should show the blurred image too, once the fade has settled.
+        scheduleWallpaperBake(delay: 1.5)
+        schedulePausedTimeout()
+    }
+
+    private func endPausedState() {
+        pendingPausedTimeout?.cancel()
+        pendingPausedTimeout = nil
+        isPaused = false
+        pausedSince = nil
+    }
+
+    /// Ends the paused artwork after the chosen time (never for "forever"); counts from
+    /// when playback stopped, so changing the duration while paused adjusts the rest.
+    private func schedulePausedTimeout() {
+        pendingPausedTimeout?.cancel()
+        pendingPausedTimeout = nil
+        guard isPaused, let seconds = model.idleArtworkDuration.seconds else { return }
+        let elapsed = pausedSince.map { Date().timeIntervalSince($0) } ?? 0
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isPaused else { return }
+            self.pendingPausedTimeout = nil
+            self.endPausedState()
+            self.beginIdleTransition()
+        }
+        pendingPausedTimeout = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(0, seconds - elapsed), execute: work)
     }
 
     private func handlePlaying(trackID: String) {
         pendingIdleRetreat?.cancel()
         pendingIdleRetreat = nil
+        endPausedState()
         isIdle = false
 
         guard trackID != currentTrackID else { return }
