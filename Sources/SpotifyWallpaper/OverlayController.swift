@@ -19,6 +19,29 @@ final class OverlayController {
     private var mainBarAdjustment = 0.0
     private var secondaryBarAdjustment = 0.0
     private var secondaryCornerRadius = Settings.maxSecondaryCornerRadius
+    /// Display id, frame and scale of each window's screen, captured at build time.
+    private var screenSignatures: [ScreenSignature] = []
+    private struct ScreenSignature: Equatable {
+        let displayID: UInt32?
+        let frame: CGRect
+        let scale: CGFloat
+    }
+
+    private static func signature(of screen: NSScreen) -> ScreenSignature {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        return ScreenSignature(
+            displayID: (screen.deviceDescription[key] as? NSNumber)?.uint32Value,
+            frame: screen.frame,
+            scale: screen.backingScaleFactor)
+    }
+
+    /// True when the windows still map one-to-one, in order, onto the current screens
+    /// (same display, frame and scale), so a rebuild would change nothing.
+    func windowsMatchCurrentScreens() -> Bool {
+        !windows.isEmpty &&
+            screenSignatures == NSScreen.screens.map(Self.signature(of:))
+    }
+
     /// Identifies our own baked images, which must never be captured as the wallpaper.
     var isBakedWallpaper: (URL) -> Bool = { _ in false }
 
@@ -28,6 +51,7 @@ final class OverlayController {
         windows = NSScreen.screens.enumerated().map { index, screen in
             OverlayWindow(screen: screen, isPrimaryDisplay: index == 0)
         }
+        screenSignatures = NSScreen.screens.map(Self.signature(of:))
         captureDesktopWallpapers(overwrite: false)
         windows.forEach {
             $0.overlayView.setHideWhenIdle(
@@ -49,8 +73,9 @@ final class OverlayController {
     }
 
     /// Playback stopped: every display fades to the blurred cover of the current track.
-    func showPausedArtwork() {
-        windows.forEach { $0.overlayView.showPausedArtwork() }
+    /// With `animated` false the paused look is applied instantly (e.g. after a rebuild).
+    func showPausedArtwork(animated: Bool = true) {
+        windows.forEach { $0.overlayView.showPausedArtwork(animated: animated) }
     }
 
     func update(track: NowPlaying, cover: NSImage, canvasURL: URL?) {

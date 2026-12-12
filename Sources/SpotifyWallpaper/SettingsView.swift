@@ -243,7 +243,7 @@ struct SettingsView: View {
             VStack(spacing: 13) {
                 SettingChoice(
                     title: "While Spotify is paused",
-                    description: "Keeps the last album cover on the desktop, softly blurred, until playback resumes.",
+                    description: "Keeps the album cover in place, slightly smaller and softly blurred, until playback resumes.",
                     selection: Binding(
                         get: { model.idleBehavior },
                         set: { model.setIdleBehavior($0) }),
@@ -667,7 +667,7 @@ private struct DesktopPreview: View {
                 : "The sample title shows the selected position and text size."
         case .playback:
             if model.idleBehavior == .blurredArtwork {
-                return "The last album cover stays, softly blurred, until music plays again."
+                return "The album cover shrinks slightly and softens until music plays again."
             }
             switch model.desktopFrameMode {
             case .always:
@@ -694,7 +694,11 @@ private struct DesktopPreview: View {
             ZStack {
                 previewBackground
 
-                if !isStoppedPreview {
+                if showsPausedArtwork {
+                    mediaCard(in: size)
+                        .scaleEffect(0.92)
+                        .blur(radius: 2)
+                } else if !isStoppedPreview {
                     mediaCard(in: size)
                     if model.songInfoVisibility != .never {
                         songInfo(in: size)
@@ -719,11 +723,8 @@ private struct DesktopPreview: View {
     @ViewBuilder
     private var previewBackground: some View {
         if showsPausedArtwork {
-            artworkGradient(canvas: false)
-                .blur(radius: 12)
-                .scaleEffect(1.15)
+            playingBackground
                 .overlay(Color.black.opacity(0.25))
-                .clipped()
         } else if isStoppedPreview {
             LinearGradient(
                 colors: [
@@ -733,30 +734,35 @@ private struct DesktopPreview: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing)
         } else {
-            switch model.backgroundMode {
-            case .albumColors:
-                if model.useVibrantColors {
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.72, green: 0.18, blue: 0.48),
-                            Color(red: 0.15, green: 0.08, blue: 0.30),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom)
-                } else {
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.34, green: 0.20, blue: 0.31),
-                            Color(red: 0.10, green: 0.07, blue: 0.13),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom)
-                }
-            case .desktopWallpaper:
-                imageBackground(model.desktopBackgroundPreview)
-            case .customImage:
-                imageBackground(model.customBackgroundImage)
+            playingBackground
+        }
+    }
+
+    @ViewBuilder
+    private var playingBackground: some View {
+        switch model.backgroundMode {
+        case .albumColors:
+            if model.useVibrantColors {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.72, green: 0.18, blue: 0.48),
+                        Color(red: 0.15, green: 0.08, blue: 0.30),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom)
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.34, green: 0.20, blue: 0.31),
+                        Color(red: 0.10, green: 0.07, blue: 0.13),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom)
             }
+        case .desktopWallpaper:
+            imageBackground(model.desktopBackgroundPreview)
+        case .customImage:
+            imageBackground(model.customBackgroundImage)
         }
     }
 
@@ -787,7 +793,7 @@ private struct DesktopPreview: View {
         }
     }
 
-    /// The sample cover drawn by the media card and the paused-artwork background.
+    /// The sample cover drawn by the media card.
     private func artworkGradient(canvas: Bool) -> LinearGradient {
         LinearGradient(
             colors: canvas
