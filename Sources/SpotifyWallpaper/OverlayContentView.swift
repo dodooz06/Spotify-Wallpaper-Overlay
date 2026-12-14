@@ -41,9 +41,16 @@ final class OverlayContentView: NSView {
     private let contentLayer = CALayer()
     private let gradientLayer = CAGradientLayer()
     private let backgroundImageLayer = CALayer()
+    /// Black veil between the background and the card; fades in while paused.
+    private let dimLayer = CALayer()
+    /// Card-sized; holds shadow + card + player + blurred copy so the paused shrink
+    /// scales them together around the card's centre.
+    private let cardContainerLayer = CALayer()
     private let cardShadowLayer = CALayer()
     private let cardLayer = CALayer()
     private let playerLayer = AVPlayerLayer()
+    /// Pre-rendered blurred copy of the card; cross-faded in while paused.
+    private let blurredCardLayer = CALayer()
     private let titleLayer = CATextLayer()
     private let artistLayer = CATextLayer()
     private let lyricsLayer = LyricsLayer()
@@ -84,6 +91,24 @@ final class OverlayContentView: NSView {
     private var visibilityGeneration = 0
     private var textHideWorkItem: DispatchWorkItem?
     private var currentBaseColor: NSColor?
+    private var isPaused = false
+    /// Invalidates in-flight paused / resume / idle fade completions.
+    private var pauseToken = 0
+    /// True while any paused styling (shrink, blur, dim) is applied or animating.
+    private var pausedStyleApplied = false
+    /// The card holds a frozen Canvas frame (portrait) rather than the cover.
+    private var pausedOnCanvasFrame = false
+    /// The cover currently on the card, and its pre-rendered blur (per source image).
+    private var currentCover: CGImage?
+    private var blurCache: (source: CGImage, image: CGImage)?
+    private var blurInFlight: CGImage?
+
+    private static let pausedScale: CGFloat = 0.92
+    private static let pausedDim: Float = 0.25
+    /// Gaussian radius on screen while paused: soft, but the album stays recognizable.
+    private static let pausedBlurRadius: CGFloat = 7
+
+    var isShowingPausedArtwork: Bool { isPaused }
 
     var hasVisibleContent: Bool { !contentLayer.isHidden }
 
@@ -106,6 +131,7 @@ final class OverlayContentView: NSView {
         }
         super.init(frame: .zero)
         wantsLayer = true
+        layerUsesCoreImageFilters = true   // background blur / colour controls use CALayer.filters
         layer?.backgroundColor = NSColor.clear.cgColor
         setupLayers()
     }
@@ -183,20 +209,33 @@ final class OverlayContentView: NSView {
         backgroundImageLayer.isHidden = true
         contentLayer.addSublayer(backgroundImageLayer)
 
-        cardShadowLayer.backgroundColor = NSColor.white.cgColor   // shadow caster behind the card
+        dimLayer.backgroundColor = NSColor.black.cgColor
+        dimLayer.opacity = 0
+        contentLayer.addSublayer(dimLayer)
+
+        contentLayer.addSublayer(cardContainerLayer)
+
+        // Shadow caster behind the card. Black, so its antialiased edge never shows as a
+        // light line around a dark cover while the card scales.
+        cardShadowLayer.backgroundColor = NSColor.black.cgColor
         cardShadowLayer.shadowColor = NSColor.black.cgColor
         cardShadowLayer.shadowOpacity = 0.45
-        contentLayer.addSublayer(cardShadowLayer)
+        cardContainerLayer.addSublayer(cardShadowLayer)
 
         cardLayer.contentsGravity = .resizeAspectFill
         cardLayer.masksToBounds = true
-        contentLayer.addSublayer(cardLayer)
+        cardContainerLayer.addSublayer(cardLayer)
 
         // The Canvas video fills the same card slot as the cover, clipped to its corners.
         playerLayer.videoGravity = .resizeAspectFill
         playerLayer.masksToBounds = true
         playerLayer.isHidden = true
-        contentLayer.addSublayer(playerLayer)
+        cardContainerLayer.addSublayer(playerLayer)
+
+        blurredCardLayer.contentsGravity = .resizeAspectFill
+        blurredCardLayer.masksToBounds = true
+        blurredCardLayer.opacity = 0
+        cardContainerLayer.addSublayer(blurredCardLayer)
 
         configureText(titleLayer, color: NSColor.white)
         configureText(artistLayer, color: NSColor(white: 1, alpha: 0.65))
@@ -237,6 +276,7 @@ final class OverlayContentView: NSView {
 
         contentLayer.frame = b
         gradientLayer.frame = b
+        dimLayer.frame = b
         let backgroundBleed = backgroundBlur * 2
         backgroundImageLayer.frame = b.insetBy(
             dx: -backgroundBleed,
@@ -274,9 +314,14 @@ final class OverlayContentView: NSView {
         let cardRect = CGRect(x: cardCenterX - cardW / 2,
                               y: (b.height - cardH) / 2 + b.height * 0.02,
                               width: cardW, height: cardH)
+        // The container is exactly the card (default centre anchor), so the paused
+        // shrink scales it in place; its children fill it in container coordinates.
+        cardContainerLayer.bounds = CGRect(origin: .zero, size: cardRect.size)
+        cardContainerLayer.position = CGPoint(x: cardRect.midX, y: cardRect.midY)
         let minSide = min(cardW, cardH)
-        for card in [cardShadowLayer, cardLayer, playerLayer] {
-            card.frame = cardRect
+        let localRect = CGRect(origin: .zero, size: cardRect.size)
+        for card in [cardShadowLayer, cardLayer, playerLayer, blurredCardLayer] {
+            card.frame = localRect
             card.cornerRadius = minSide * 0.03
             card.contentsScale = s
         }
@@ -399,10 +444,22 @@ final class OverlayContentView: NSView {
 
     func update(track: NowPlaying, cover: NSImage, canvasURL: URL?) {
         let wasIdle = isIdle
+        let resumingFromPause = isPaused
         let isNewTrack = track.id != shownTrackID
         let revealWholeOverlay =
+            !resumingFromPause &&
             hideWhenIdle && desktopFrameMode == .whenPlaying &&
             (wasIdle || layer?.isHidden == true)
+        isPaused = false
+        pauseToken += 1
+        if !resumingFromPause {
+            cancelIdleFade()
+            resetPausedState()
+        }
+        // Resuming the same Canvas track: keep the frozen frame until the video is up.
+        let keepFrozenFrame =
+            resumingFromPause && !isNewTrack && pausedOnCanvasFrame && canvasURL != nil
+        pausedOnCanvasFrame = false
         isIdle = false
         layer?.isHidden = false
         applyFrameVisibility()
@@ -416,7 +473,7 @@ final class OverlayContentView: NSView {
         }
 
         let wasHidden = contentLayer.isHidden || (wasIdle && hideWhenIdle)
-        let shouldSlide = !wasHidden && isNewTrack
+        let shouldSlide = !wasHidden && isNewTrack && !resumingFromPause
         // Preserve the complete old scene underneath the incoming one.
         let outgoing = shouldSlide ? snapshotScene() : nil
         if lyricsLayer.trackID != track.id {
@@ -430,11 +487,18 @@ final class OverlayContentView: NSView {
         // all motion; Core Animation's default contents/colors fades cause ghosting.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let cg = cover.cgImage(
+        if !keepFrozenFrame, let cg = cover.cgImage(
             forProposedRect: nil,
             context: nil,
             hints: nil) {
             cardLayer.contents = cg
+            currentCover = cg
+            if resumingFromPause && isNewTrack {
+                // The blurred copy is still on screen: swap in the new cover's.
+                blurredCardLayer.contents = blurredImageNow(for: cg)
+            } else {
+                preRenderBlur(for: cg)
+            }
         }
         applyGradient(from: base)
         titleLayer.string = track.title
@@ -442,19 +506,23 @@ final class OverlayContentView: NSView {
         CATransaction.commit()
 
         canvasRevealNotBefore =
-            CACurrentMediaTime() + (shouldSlide ? 0.62 : 0)
+            CACurrentMediaTime() +
+            (shouldSlide ? 0.62 : (resumingFromPause ? 0.8 : 0))
         if let canvasURL {
             startCanvas(url: canvasURL)
         } else {
             stopCanvas()
         }
-        startAmbientAnimations()
+        startAmbientAnimations(driftFromCenter: resumingFromPause)
         layoutSubtreeIfNeeded()
 
         shownTrackID = track.id
         contentLayer.isHidden = false
-        if wasIdle || isNewTrack {
+        if wasIdle || isNewTrack || resumingFromPause {
             applySongInfoVisibility()
+        }
+        if resumingFromPause {
+            animateResumeFromPause()
         }
         // First appearance / resuming from idle gets the circular fill; a song switch
         // slides old→off and new→in; a Canvas upgrade of the same track gets nothing.
@@ -501,6 +569,11 @@ final class OverlayContentView: NSView {
             container.addSublayer(background)
         }
 
+        // Mirror the card container (it may be mid-resume), then draw the card inside.
+        let cardGroup = CALayer()
+        copyPresentationGeometry(from: cardContainerLayer, to: cardGroup)
+        container.addSublayer(cardGroup)
+
         let shadow = CALayer()
         let shadowSource = cardShadowLayer.presentation() ??
             cardShadowLayer
@@ -513,7 +586,7 @@ final class OverlayContentView: NSView {
         shadow.shadowOpacity = shadowSource.shadowOpacity
         shadow.shadowRadius = shadowSource.shadowRadius
         shadow.shadowOffset = shadowSource.shadowOffset
-        container.addSublayer(shadow)
+        cardGroup.addSublayer(shadow)
 
         // Freeze the exact outgoing media. This prevents a playing Canvas from briefly
         // reverting to its cover while the old scene moves away.
@@ -533,7 +606,7 @@ final class OverlayContentView: NSView {
         media.contentsGravity = visibleMediaLayer.contentsGravity
         media.cornerRadius = mediaSource.cornerRadius
         media.masksToBounds = true
-        container.addSublayer(media)
+        cardGroup.addSublayer(media)
 
         for src in [titleLayer, artistLayer] {
             let presented = (src.presentation() as? CATextLayer) ??
@@ -684,7 +757,7 @@ final class OverlayContentView: NSView {
     func setSongInfoVisibility(_ visibility: SongInfoVisibility) {
         songInfoVisibility = visibility
         needsLayout = true   // the lyrics column avoids visible song info
-        guard !isIdle else { return }
+        guard !isIdle, !isPaused else { return }
         applySongInfoVisibility()
     }
 
@@ -748,7 +821,8 @@ final class OverlayContentView: NSView {
 
     /// Re-lays out, then springs the artwork from where it was to its new place.
     private func glideCard(_ relayout: () -> Void) {
-        let cards: [CALayer] = [cardShadowLayer, cardLayer, playerLayer]
+        // The card's pieces sit inside the container, so the container is what moves.
+        let cards: [CALayer] = [cardContainerLayer]
         let before = cards.map { ($0.presentation() ?? $0).position }
         needsLayout = true
         relayout()
@@ -766,13 +840,16 @@ final class OverlayContentView: NSView {
     }
 
     func revealSongInfo() {
-        guard !isIdle, songInfoVisibility != .always else { return }
+        guard !isIdle, !isPaused, songInfoVisibility != .always else { return }
         showTextTemporarily()
     }
 
     /// Nothing playing: either retreat the whole overlay into the bottom-left corner or
     /// hide only the content and leave the black bar + corners visible.
     func showIdle() {
+        let wasPaused = isPaused
+        isPaused = false
+        pauseToken += 1
         isIdle = true
         visibilityGeneration += 1
         textHideWorkItem?.cancel()
@@ -781,11 +858,395 @@ final class OverlayContentView: NSView {
         shownTrackID = nil
         if hideWhenIdle {
             hideIdleLayers(animated: true)
+        } else if wasPaused {
+            fadeOutContentForIdle()
         } else {
             contentLayer.isHidden = true
             stopCanvas()
             applyFrameVisibility()
         }
+    }
+
+    // MARK: - Paused look
+
+    /// Shrinks the card and cross-fades it to a pre-rendered blurred copy, dims the
+    /// background and fades the text, all in one ~1 s motion built purely from
+    /// GPU-composited properties (transform and opacity). Ambient animations and Canvas
+    /// playback stop; a Canvas video freezes on its current frame. With `animated` false
+    /// the final paused state is applied at once (blur rendered synchronously if needed).
+    func showPausedArtwork(animated: Bool = true) {
+        guard !isPaused, !contentLayer.isHidden else { return }
+        isPaused = true
+        pauseToken += 1
+        let token = pauseToken
+        pausedStyleApplied = true
+        textHideWorkItem?.cancel()
+        textHideWorkItem = nil
+        applyFrameVisibility()
+
+        // Choose what the card shows while paused. A playing Canvas freezes on its
+        // current frame (shown through cardLayer); otherwise it is the cover.
+        var source: CGImage? = currentCover
+        var froze = false
+        if player != nil {
+            player?.pause()
+            if let frame = currentVideoFrame() {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                cardLayer.contents = frame
+                cardLayer.isHidden = false
+                playerLayer.isHidden = true
+                CATransaction.commit()
+                pausedOnCanvasFrame = true
+                source = frame
+                froze = true
+            }
+        }
+        guard let source else {
+            if animated {
+                beginPausedAnimation(token: token, blurred: nil, zoomFrozen: froze)
+            } else {
+                applyPausedStateInstantly(blurred: nil)
+            }
+            return
+        }
+        if !animated {
+            let blurred: CGImage?
+            if let cache = blurCache, cache.source === source {
+                blurred = cache.image
+            } else {
+                blurred = Self.renderBlur(source, cardSize: cardLayer.bounds.size)
+                if let blurred { blurCache = (source, blurred) }
+            }
+            applyPausedStateInstantly(blurred: blurred)
+            return
+        }
+        // The blur is rendered off the main thread; the animation starts once it is
+        // ready (immediately when it was pre-rendered with the cover).
+        let size = cardLayer.bounds.size
+        prepareBlur(for: source, cardSize: size) { [weak self] blurred in
+            self?.beginPausedAnimation(
+                token: token, blurred: blurred, zoomFrozen: froze)
+        }
+    }
+
+    /// The end state of `beginPausedAnimation`, applied without any animation.
+    private func applyPausedStateInstantly(blurred: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let blurred, (blurredCardLayer.contents as AnyObject?) !== blurred {
+            blurredCardLayer.contents = blurred
+        }
+        cardContainerLayer.removeAllAnimations()
+        cardContainerLayer.transform = CATransform3DMakeScale(
+            Self.pausedScale, Self.pausedScale, 1)
+        blurredCardLayer.removeAllAnimations()
+        blurredCardLayer.opacity = blurred != nil ? 1 : 0
+        dimLayer.removeAllAnimations()
+        dimLayer.opacity = Self.pausedDim
+        titleLayer.removeAllAnimations()
+        artistLayer.removeAllAnimations()
+        titleLayer.opacity = 0
+        artistLayer.opacity = 0
+        lyricsLayer.removeAnimation(forKey: "text-fade-in")
+        lyricsLayer.removeAnimation(forKey: "text-fade-out")
+        lyricsLayer.opacity = 0
+        cardLayer.removeAnimation(forKey: "kenburns")
+        cardLayer.removeAnimation(forKey: "kenburns-settle")
+        blurredCardLayer.removeAnimation(forKey: "kenburns-settle")
+        gradientLayer.removeAnimation(forKey: "drift")
+        gradientLayer.removeAnimation(forKey: "drift-settle")
+        CATransaction.commit()
+        if player != nil { stopCanvas(resetAspect: false) }
+    }
+
+    private func beginPausedAnimation(token: Int, blurred: CGImage?, zoomFrozen: Bool) {
+        guard isPaused, pauseToken == token else { return }
+        let d: CFTimeInterval = 1.0
+
+        // Read the on-screen state first so every animation starts where it is now.
+        let fromScale = presented(cardContainerLayer, "transform.scale", 1)
+        let fromBlend = blurredCardLayer.presentation()?.opacity ??
+            blurredCardLayer.opacity
+        let fromDim = dimLayer.presentation()?.opacity ?? dimLayer.opacity
+        let fromTitle = titleLayer.presentation()?.opacity ?? titleLayer.opacity
+        let fromArtist = artistLayer.presentation()?.opacity ?? artistLayer.opacity
+        let fromLyrics = lyricsLayer.presentation()?.opacity ?? lyricsLayer.opacity
+        // A frozen Canvas frame was never Ken-Burns-zoomed, so it starts at 1.
+        let fromZoom: CGFloat = zoomFrozen ? 1 : presented(cardLayer, "transform.scale", 1)
+        let fromDrift = gradientLayer.presentation()?.startPoint ??
+            gradientLayer.startPoint
+        let hasBlur = blurred != nil
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let blurred {
+            let same = (blurredCardLayer.contents as AnyObject?) === blurred
+            if !same { blurredCardLayer.contents = blurred }
+        }
+        cardContainerLayer.removeAllAnimations()
+        cardContainerLayer.transform = CATransform3DMakeScale(
+            Self.pausedScale, Self.pausedScale, 1)
+        blurredCardLayer.removeAllAnimations()
+        blurredCardLayer.opacity = hasBlur ? 1 : 0
+        dimLayer.removeAllAnimations()
+        dimLayer.opacity = Self.pausedDim
+        titleLayer.opacity = 0
+        artistLayer.opacity = 0
+        lyricsLayer.opacity = 0
+        for text in [titleLayer, artistLayer, lyricsLayer] as [CALayer] {
+            text.removeAnimation(forKey: "delayed-text-fade")
+            text.removeAnimation(forKey: "text-fade-in")
+            text.removeAnimation(forKey: "text-fade-out")
+        }
+        cardLayer.removeAnimation(forKey: "kenburns")
+        gradientLayer.removeAnimation(forKey: "drift")
+        CATransaction.commit()
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            // Teardown happens after the motion, never in front of it.
+            guard let self, self.isPaused, self.pauseToken == token else { return }
+            if self.player != nil { self.stopCanvas(resetAspect: false) }
+        }
+        cardContainerLayer.add(
+            motion("transform.scale", fromScale, Self.pausedScale, d),
+            forKey: "paused-scale")
+        if hasBlur {
+            blurredCardLayer.add(
+                motion("opacity", fromBlend, 1, d), forKey: "paused-blend")
+        }
+        dimLayer.add(
+            motion("opacity", fromDim, Self.pausedDim, d), forKey: "paused-dim")
+        titleLayer.add(
+            motion("opacity", fromTitle, 0, d), forKey: "text-fade-out")
+        artistLayer.add(
+            motion("opacity", fromArtist, 0, d), forKey: "text-fade-out")
+        lyricsLayer.add(
+            motion("opacity", fromLyrics, 0, d), forKey: "text-fade-out")
+        // Settle the ambient zoom instead of snapping it back; the blurred copy follows
+        // the same curve so the two stay aligned during the cross-fade.
+        cardLayer.add(
+            motion("transform.scale", fromZoom, 1, d), forKey: "kenburns-settle")
+        blurredCardLayer.add(
+            motion("transform.scale", fromZoom, 1, d), forKey: "kenburns-settle")
+        gradientLayer.add(
+            motion("startPoint", fromDrift, gradientLayer.startPoint, d),
+            forKey: "drift-settle")
+        CATransaction.commit()
+    }
+
+    /// The reverse of the paused motion (~0.8 s): the card sharpens and grows back in
+    /// place while the dim clears and the song info returns as for a fresh appearance.
+    private func animateResumeFromPause() {
+        let token = pauseToken
+        let d: CFTimeInterval = 0.8
+        let fromScale = presented(cardContainerLayer, "transform.scale", Self.pausedScale)
+        let fromBlend = blurredCardLayer.presentation()?.opacity ??
+            blurredCardLayer.opacity
+        let fromDim = dimLayer.presentation()?.opacity ?? dimLayer.opacity
+        let fromTitle = titleLayer.presentation()?.opacity ?? 0
+        let fromArtist = artistLayer.presentation()?.opacity ?? 0
+        let fromLyrics = lyricsLayer.presentation()?.opacity ?? 0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cardContainerLayer.removeAllAnimations()
+        cardContainerLayer.transform = CATransform3DIdentity
+        blurredCardLayer.removeAllAnimations()
+        blurredCardLayer.opacity = 0
+        dimLayer.removeAllAnimations()
+        dimLayer.opacity = 0
+        for text in [titleLayer, artistLayer, lyricsLayer] as [CALayer] {
+            text.removeAnimation(forKey: "text-fade-out")
+        }
+        lyricsLayer.opacity = 1
+        cardLayer.removeAnimation(forKey: "kenburns-settle")
+        gradientLayer.removeAnimation(forKey: "drift-settle")
+        CATransaction.commit()
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, !self.isPaused, self.pauseToken == token else { return }
+            self.pausedStyleApplied = false
+        }
+        cardContainerLayer.add(
+            motion("transform.scale", fromScale, 1, d), forKey: "resume-scale")
+        blurredCardLayer.add(
+            motion("opacity", fromBlend, 0, d), forKey: "resume-blend")
+        dimLayer.add(motion("opacity", fromDim, 0, d), forKey: "resume-dim")
+        lyricsLayer.add(
+            motion("opacity", fromLyrics, 1, d), forKey: "text-fade-in")
+        // Text comes back to whatever the visibility setting just chose.
+        if titleLayer.opacity > 0 {
+            titleLayer.add(
+                motion("opacity", fromTitle, titleLayer.opacity, d),
+                forKey: "text-fade-in")
+            artistLayer.add(
+                motion("opacity", fromArtist, artistLayer.opacity, d),
+                forKey: "text-fade-in")
+        }
+        CATransaction.commit()
+    }
+
+    /// A single eased animation, the building block of the paused / resume motion.
+    private func motion(
+        _ keyPath: String,
+        _ from: Any,
+        _ to: Any,
+        _ duration: CFTimeInterval
+    ) -> CABasicAnimation {
+        let animation = CABasicAnimation(keyPath: keyPath)
+        animation.fromValue = from
+        animation.toValue = to
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        return animation
+    }
+
+    private func presented(_ layer: CALayer, _ keyPath: String, _ fallback: CGFloat) -> CGFloat {
+        let source = layer.presentation() ?? layer
+        return (source.value(forKeyPath: keyPath) as? NSNumber).map { CGFloat($0.doubleValue) }
+            ?? fallback
+    }
+
+    // MARK: - Pre-rendered blur
+
+    private static let blurContext = CIContext()
+    private static let blurQueue = DispatchQueue(
+        label: "SpotifyWallpaper.pausedBlur", qos: .userInitiated)
+
+    /// Gaussian-blurs `source` so that, aspect-filled into a card of `cardSize` points,
+    /// the blur is `pausedBlurRadius` points on screen. Safe off the main thread.
+    private static func renderBlur(_ source: CGImage, cardSize: CGSize) -> CGImage? {
+        guard cardSize.width > 0, cardSize.height > 0 else { return nil }
+        // Image pixels per card point under aspect-fill.
+        let pixelsPerPoint = min(
+            CGFloat(source.width) / cardSize.width,
+            CGFloat(source.height) / cardSize.height)
+        let input = CIImage(cgImage: source)
+        let extent = input.extent
+        let output = input
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(pausedBlurRadius * pixelsPerPoint))
+            .cropped(to: extent)
+        return blurContext.createCGImage(output, from: extent)
+    }
+
+    /// Card size for a square cover (what the layout will use), for pre-rendering.
+    private func coverCardSize() -> CGSize {
+        let side = min(bounds.width * 0.42, bounds.height * 0.5)
+        return side > 0 ? CGSize(width: side, height: side) : CGSize(width: 400, height: 400)
+    }
+
+    /// Delivers the blurred copy of `source` on the main queue: straight away when
+    /// cached, otherwise after rendering on the background queue.
+    private func prepareBlur(
+        for source: CGImage,
+        cardSize: CGSize,
+        completion: @escaping (CGImage?) -> Void
+    ) {
+        if let cache = blurCache, cache.source === source {
+            completion(cache.image)
+            return
+        }
+        Self.blurQueue.async { [weak self] in
+            let image = Self.renderBlur(source, cardSize: cardSize)
+            DispatchQueue.main.async {
+                if let self, let image { self.blurCache = (source, image) }
+                completion(image)
+            }
+        }
+    }
+
+    /// Starts rendering the blurred copy of a freshly set cover, ahead of any pause.
+    private func preRenderBlur(for cover: CGImage) {
+        if let cache = blurCache, cache.source === cover { return }
+        if blurInFlight === cover { return }
+        blurInFlight = cover
+        prepareBlur(for: cover, cardSize: coverCardSize()) { [weak self] image in
+            guard let self else { return }
+            if self.blurInFlight === cover { self.blurInFlight = nil }
+            // Only a still-current cover, and never over a paused Canvas frame.
+            guard self.currentCover === cover, !self.isPaused, let image else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.blurredCardLayer.contents = image
+            CATransaction.commit()
+        }
+    }
+
+    /// One-off synchronous render, used only when a new track resumes from pause.
+    private func blurredImageNow(for cover: CGImage) -> CGImage? {
+        if let cache = blurCache, cache.source === cover { return cache.image }
+        guard let image = Self.renderBlur(cover, cardSize: coverCardSize()) else { return nil }
+        blurCache = (cover, image)
+        return image
+    }
+
+    /// Paused → idle without the retreat animation: fade the whole content out.
+    private func fadeOutContentForIdle() {
+        let token = pauseToken
+        let from = contentLayer.presentation()?.opacity ?? 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.opacity = 0
+        CATransaction.commit()
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = 0
+        fade.duration = 1.0
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.isIdle, !self.isPaused,
+                  self.pauseToken == token else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.contentLayer.isHidden = true
+            self.contentLayer.opacity = 1
+            CATransaction.commit()
+            self.resetPausedState()
+            self.stopCanvas()
+            self.applyFrameVisibility()
+        }
+        contentLayer.add(fade, forKey: "idle-fade")
+        CATransaction.commit()
+    }
+
+    /// Undoes an in-flight paused → idle fade (a new track arrived meanwhile).
+    private func cancelIdleFade() {
+        guard contentLayer.animation(forKey: "idle-fade") != nil ||
+                contentLayer.opacity != 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.removeAnimation(forKey: "idle-fade")
+        contentLayer.opacity = 1
+        CATransaction.commit()
+    }
+
+    /// Drops every trace of the paused look (instantly, nothing visible changes).
+    private func resetPausedState() {
+        guard pausedStyleApplied else { return }
+        pausedStyleApplied = false
+        pausedOnCanvasFrame = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cardContainerLayer.removeAllAnimations()
+        cardContainerLayer.transform = CATransform3DIdentity
+        blurredCardLayer.removeAllAnimations()
+        blurredCardLayer.opacity = 0
+        dimLayer.removeAllAnimations()
+        dimLayer.opacity = 0
+        cardLayer.removeAnimation(forKey: "kenburns-settle")
+        gradientLayer.removeAnimation(forKey: "drift-settle")
+        for text in [titleLayer, artistLayer, lyricsLayer] as [CALayer] {
+            text.removeAnimation(forKey: "text-fade-out")
+            text.removeAnimation(forKey: "text-fade-in")
+        }
+        lyricsLayer.opacity = 1
+        CATransaction.commit()
     }
 
     func setHideWhenIdle(
@@ -794,6 +1255,7 @@ final class OverlayContentView: NSView {
         animated: Bool
     ) {
         hideWhenIdle = enabled
+        if isPaused { return }   // the flag only matters once the paused cover ends
         isIdle = currentlyIdle
         visibilityGeneration += 1
 
@@ -833,7 +1295,7 @@ final class OverlayContentView: NSView {
         case .never:
             visible = false
         case .whenPlaying:
-            visible = !isIdle
+            visible = !isIdle || isPaused
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -922,6 +1384,7 @@ final class OverlayContentView: NSView {
             target.mask = nil
             contentLayer.isHidden = true
             root.isHidden = hidesWholeOverlay
+            resetPausedState()
         }
     }
 
@@ -1004,6 +1467,7 @@ final class OverlayContentView: NSView {
             self.contentLayer.isHidden = true
             target.isHidden = true
             self.stopCanvas()
+            self.resetPausedState()
         }
         mask.add(retreat, forKey: "retreat")
         CATransaction.commit()
@@ -1072,7 +1536,7 @@ final class OverlayContentView: NSView {
         loadVideoAspect(url: url)
     }
 
-    private func stopCanvas() {
+    private func stopCanvas(resetAspect: Bool = true) {
         canvasRevealNotBefore = 0
         playerReadyObservation?.invalidate()
         playerReadyObservation = nil
@@ -1096,7 +1560,7 @@ final class OverlayContentView: NSView {
         playerLayer.isHidden = true
         cardLayer.isHidden = false
         CATransaction.commit()
-        updateCardAspect(1.0)          // square for the cover
+        if resetAspect { updateCardAspect(1.0) }   // square for the cover
     }
 
     private func attachVideoOutput(to item: AVPlayerItem?) {
@@ -1149,7 +1613,7 @@ final class OverlayContentView: NSView {
 
     // MARK: - Ambient motion
 
-    private func startAmbientAnimations() {
+    private func startAmbientAnimations(driftFromCenter: Bool = false) {
         // Slow Ken Burns zoom on the cover card (cover mode).
         let zoom = CABasicAnimation(keyPath: "transform.scale")
         zoom.fromValue = 1.0
@@ -1163,7 +1627,7 @@ final class OverlayContentView: NSView {
 
         // Drifting gradient.
         let drift = CABasicAnimation(keyPath: "startPoint")
-        drift.fromValue = CGPoint(x: 0.3, y: 1.0)
+        drift.fromValue = CGPoint(x: driftFromCenter ? 0.5 : 0.3, y: 1.0)
         drift.toValue = CGPoint(x: 0.7, y: 1.0)
         drift.duration = 18
         drift.autoreverses = true

@@ -294,12 +294,40 @@ struct SettingsView: View {
             title: "When Playback Stops",
             subtitle: "Choose what remains visible while Spotify is idle.",
             systemImage: "stop.circle") {
-            SettingToggle(
-                title: "Hide the now-playing artwork",
-                description: "Slides the artwork away until playback resumes.",
-                isOn: Binding(
-                    get: { model.hideOverlayWhenIdle },
-                    set: { model.setHideOverlayWhenIdle($0) }))
+            VStack(spacing: 13) {
+                SettingChoice(
+                    title: "While Spotify is paused",
+                    description: "Keeps the album cover in place, slightly smaller and softly blurred, until playback resumes.",
+                    selection: Binding(
+                        get: { model.idleBehavior },
+                        set: { model.setIdleBehavior($0) }),
+                    choices: [
+                        ("Blurred artwork", .blurredArtwork),
+                        ("My wallpaper", .wallpaper),
+                    ])
+                if model.idleBehavior == .blurredArtwork {
+                    Divider()
+                    SettingChoice(
+                        title: "Return to wallpaper after",
+                        description: "After this long without music, your wallpaper comes back.",
+                        selection: Binding(
+                            get: { model.idleArtworkDuration },
+                            set: { model.setIdleArtworkDuration($0) }),
+                        choices: [
+                            ("5 min", .fiveMinutes),
+                            ("10 min", .tenMinutes),
+                            ("30 min", .thirtyMinutes),
+                            ("Never", .forever),
+                        ])
+                }
+                Divider()
+                SettingToggle(
+                    title: "Hide the now-playing artwork",
+                    description: "Slides the artwork away when your wallpaper returns.",
+                    isOn: Binding(
+                        get: { model.hideOverlayWhenIdle },
+                        set: { model.setHideOverlayWhenIdle($0) }))
+            }
         }
     }
 
@@ -646,6 +674,11 @@ private struct DesktopPreview: View {
         model.selectedSettingsPage == .playback
     }
 
+    /// Paused artwork keeps the desktop looking like playback.
+    private var showsPausedArtwork: Bool {
+        isStoppedPreview && model.idleBehavior == .blurredArtwork
+    }
+
     private var frameVisible: Bool {
         switch model.desktopFrameMode {
         case .always:
@@ -653,7 +686,7 @@ private struct DesktopPreview: View {
         case .never:
             return false
         case .whenPlaying:
-            return !isStoppedPreview
+            return !isStoppedPreview || showsPausedArtwork
         }
     }
 
@@ -692,6 +725,9 @@ private struct DesktopPreview: View {
                 ? "The line being sung is highlighted and the lyrics glide up as the song plays."
                 : "Lyrics are off; the artwork stays centered."
         case .playback:
+            if model.idleBehavior == .blurredArtwork {
+                return "The album cover shrinks slightly and softens until music plays again."
+            }
             switch model.desktopFrameMode {
             case .always:
                 return "The black desktop frame remains after the artwork retreats."
@@ -717,21 +753,12 @@ private struct DesktopPreview: View {
             ZStack {
                 previewBackground
 
-                if !isStoppedPreview {
-                    if model.showLyrics {
-                        HStack(spacing: size.width * 0.06) {
-                            if model.lyricsPosition == .right {
-                                mediaCard(in: size)
-                                lyricsPreview(in: size)
-                            } else {
-                                lyricsPreview(in: size)
-                                mediaCard(in: size)
-                            }
-                        }
-                        .padding(.top, size.height * 0.06)
-                    } else {
-                        mediaCard(in: size)
-                    }
+                if showsPausedArtwork {
+                    artworkArrangement(in: size, showsLyricsText: false)
+                        .scaleEffect(0.92)
+                        .blur(radius: 2)
+                } else if !isStoppedPreview {
+                    artworkArrangement(in: size, showsLyricsText: true)
                     if model.songInfoVisibility != .never {
                         songInfo(in: size)
                     }
@@ -754,7 +781,10 @@ private struct DesktopPreview: View {
 
     @ViewBuilder
     private var previewBackground: some View {
-        if isStoppedPreview {
+        if showsPausedArtwork {
+            playingBackground
+                .overlay(Color.black.opacity(0.25))
+        } else if isStoppedPreview {
             LinearGradient(
                 colors: [
                     Color(red: 0.12, green: 0.22, blue: 0.38),
@@ -763,30 +793,35 @@ private struct DesktopPreview: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing)
         } else {
-            switch model.backgroundMode {
-            case .albumColors:
-                if model.useVibrantColors {
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.72, green: 0.18, blue: 0.48),
-                            Color(red: 0.15, green: 0.08, blue: 0.30),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom)
-                } else {
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.34, green: 0.20, blue: 0.31),
-                            Color(red: 0.10, green: 0.07, blue: 0.13),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom)
-                }
-            case .desktopWallpaper:
-                imageBackground(model.desktopBackgroundPreview)
-            case .customImage:
-                imageBackground(model.customBackgroundImage)
+            playingBackground
+        }
+    }
+
+    @ViewBuilder
+    private var playingBackground: some View {
+        switch model.backgroundMode {
+        case .albumColors:
+            if model.useVibrantColors {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.72, green: 0.18, blue: 0.48),
+                        Color(red: 0.15, green: 0.08, blue: 0.30),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom)
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.34, green: 0.20, blue: 0.31),
+                        Color(red: 0.10, green: 0.07, blue: 0.13),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom)
             }
+        case .desktopWallpaper:
+            imageBackground(model.desktopBackgroundPreview)
+        case .customImage:
+            imageBackground(model.customBackgroundImage)
         }
     }
 
@@ -817,18 +852,23 @@ private struct DesktopPreview: View {
         }
     }
 
+    /// The sample cover drawn by the media card.
+    private func artworkGradient(canvas: Bool) -> LinearGradient {
+        LinearGradient(
+            colors: canvas
+                ? [Color.pink, Color.purple, Color.indigo]
+                : [Color.orange, Color.pink, Color.purple],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing)
+    }
+
     private func mediaCard(in size: CGSize) -> some View {
         let canvas = model.mediaDisplayMode == .canvasWhenAvailable
         let cardWidth = canvas ? size.width * 0.20 : size.width * 0.27
         let cardHeight = canvas ? cardWidth * 1.72 : cardWidth
 
         return ZStack {
-            LinearGradient(
-                colors: canvas
-                    ? [Color.pink, Color.purple, Color.indigo]
-                    : [Color.orange, Color.pink, Color.purple],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing)
+            artworkGradient(canvas: canvas)
             Image(systemName: canvas ? "video.fill" : "music.note")
                 .font(.system(size: canvas ? 18 : 22, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.82))
@@ -866,6 +906,26 @@ private struct DesktopPreview: View {
             maxHeight: .infinity,
             alignment: songInfoAlignment)
         .padding(songInfoPadding(in: size))
+    }
+
+    /// The card alone, or beside the lyrics column when lyrics are on. While paused the
+    /// lyrics text fades but keeps its space, as on the desktop.
+    @ViewBuilder
+    private func artworkArrangement(in size: CGSize, showsLyricsText: Bool) -> some View {
+        if model.showLyrics {
+            HStack(spacing: size.width * 0.06) {
+                if model.lyricsPosition == .right {
+                    mediaCard(in: size)
+                    lyricsPreview(in: size).opacity(showsLyricsText ? 1 : 0)
+                } else {
+                    lyricsPreview(in: size).opacity(showsLyricsText ? 1 : 0)
+                    mediaCard(in: size)
+                }
+            }
+            .padding(.top, size.height * 0.06)
+        } else {
+            mediaCard(in: size)
+        }
     }
 
     private func lyricsPreview(in size: CGSize) -> some View {

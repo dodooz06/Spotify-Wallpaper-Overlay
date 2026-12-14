@@ -57,6 +57,28 @@ enum OverlayBackgroundMode: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+/// What stays on the desktop while Spotify is not playing.
+enum IdleBehavior: String, CaseIterable, Identifiable {
+    case blurredArtwork
+    case wallpaper
+
+    var id: Self { self }
+}
+
+/// How long the blurred artwork stays before the wallpaper returns.
+enum IdleArtworkDuration: Int, CaseIterable, Identifiable {
+    case fiveMinutes = 300
+    case tenMinutes = 600
+    case thirtyMinutes = 1800
+    case forever = 0
+
+    var id: Self { self }
+
+    var seconds: TimeInterval? {
+        self == .forever ? nil : TimeInterval(rawValue)
+    }
+}
+
 /// Small persisted preferences (UserDefaults).
 enum Settings {
     private static let menuBarKey = "showMenuBarIcon"
@@ -82,6 +104,8 @@ enum Settings {
     private static let backgroundBrightnessKey = "backgroundBrightness"
     private static let customBackgroundImagePathKey = "customBackgroundImagePath"
     private static let customBackgroundImageNameKey = "customBackgroundImageName"
+    private static let idleBehaviorKey = "idleBehavior"
+    private static let idleArtworkDurationKey = "idleArtworkDurationSeconds"
     private static let mainBarAdjustmentKey = "mainDisplayBarAdjustmentPixels"
     private static let secondaryBarAdjustmentKey = "secondaryDisplayBarAdjustmentPixels"
     private static let secondaryCornerRadiusKey = "secondaryDisplayCornerRadius"
@@ -264,6 +288,28 @@ enum Settings {
             UserDefaults.standard.set(
                 newValue,
                 forKey: customBackgroundImageNameKey)
+        }
+    }
+
+    /// What stays on the desktop while playback is stopped.
+    static var idleBehavior: IdleBehavior {
+        get { rawValue(idleBehaviorKey, default: IdleBehavior.blurredArtwork) }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: idleBehaviorKey) }
+    }
+
+    /// How long the blurred artwork stays before the wallpaper returns.
+    static var idleArtworkDuration: IdleArtworkDuration {
+        get {
+            guard UserDefaults.standard.object(forKey: idleArtworkDurationKey) != nil,
+                  let value = IdleArtworkDuration(
+                    rawValue: UserDefaults.standard.integer(
+                        forKey: idleArtworkDurationKey)) else {
+                return .tenMinutes
+            }
+            return value
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: idleArtworkDurationKey)
         }
     }
 

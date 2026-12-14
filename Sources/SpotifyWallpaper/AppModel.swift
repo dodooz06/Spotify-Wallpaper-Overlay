@@ -57,6 +57,8 @@ final class AppModel: ObservableObject {
     @Published var customBackgroundImageName: String?
     @Published var desktopBackgroundPreview: NSImage?
     @Published var selectedSettingsPage = SettingsPage.display
+    @Published var idleBehavior = IdleBehavior.blurredArtwork
+    @Published var idleArtworkDuration = IdleArtworkDuration.tenMinutes
     @Published var mainDisplayBarAdjustment = 0.0
     @Published var secondaryDisplayBarAdjustment = 0.0
     @Published var secondaryDisplayCornerRadius = Settings.maxSecondaryCornerRadius
@@ -82,6 +84,8 @@ final class AppModel: ObservableObject {
     var setBackgroundBlur: (Double) -> Void = { _ in }
     var setBackgroundBrightness: (Double) -> Void = { _ in }
     var chooseBackgroundImageAction: () -> Void = {}
+    var setIdleBehavior: (IdleBehavior) -> Void = { _ in }
+    var setIdleArtworkDuration: (IdleArtworkDuration) -> Void = { _ in }
     var setMainDisplayBarAdjustment: (Double) -> Void = { _ in }
     var setSecondaryDisplayBarAdjustment: (Double) -> Void = { _ in }
     var setSecondaryDisplayCornerRadius: (Double) -> Void = { _ in }

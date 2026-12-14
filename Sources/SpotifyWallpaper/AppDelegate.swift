@@ -20,6 +20,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var pendingWallpaperBake: DispatchWorkItem?
     private var pendingIdleRetreat: DispatchWorkItem?
+    private var pendingPausedTimeout: DispatchWorkItem?
+    /// What the baked wallpaper currently shows ("<track>|playing" / "<track>|paused");
+    /// nil when nothing is baked or the composition changed since.
+    private var bakedKey: String?
     private var standInGeneration = 0
     private var signalSources: [DispatchSourceSignal] = []
     private var desktopClickMonitor: Any?
@@ -51,7 +55,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastTrack: NowPlaying?
     private var lastCover: NSImage?
     private var lastCanvasURL: URL?
+    /// True while idle (`isIdle` stays true too).
     private var isIdle = false
+    /// Idle with the blurred cover still on screen instead of the wallpaper.
+    private var isPaused = false
+    private var pausedSince: Date?
 
     private let model = AppModel()
     private var loginController: SpotifyLoginController?
@@ -66,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.showDockIcon = Settings.showDockIcon
         model.bakeInMissionControl = Settings.bakeInMissionControl
         model.hideOverlayWhenIdle = Settings.hideOverlayWhenIdle
+        model.idleBehavior = Settings.idleBehavior
+        model.idleArtworkDuration = Settings.idleArtworkDuration
         model.desktopFrameMode = Settings.desktopFrameMode
         model.showDesktopFrameOnSecondaryDisplays =
             Settings.showDesktopFrameOnSecondaryDisplays
@@ -99,6 +109,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.setHideOverlayWhenIdle = { [weak self] on in
             self?.applyHideOverlayWhenIdle(on)
+        }
+        model.setIdleBehavior = { [weak self] behavior in
+            self?.applyIdleBehavior(behavior)
+        }
+        model.setIdleArtworkDuration = { [weak self] duration in
+            self?.applyIdleArtworkDuration(duration)
         }
         model.setDesktopFrameMode = { [weak self] mode in
             self?.applyDesktopFrameMode(mode)
@@ -219,6 +235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lyricsTimer?.invalidate()
         pendingWallpaperBake?.cancel()
         pendingIdleRetreat?.cancel()
+        pendingPausedTimeout?.cancel()
         if let desktopClickMonitor {
             NSEvent.removeMonitor(desktopClickMonitor)
             self.desktopClickMonitor = nil
@@ -335,7 +352,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingIdleRetreat?.cancel()
             pendingIdleRetreat = nil
             wallpaperBaker.restore()
-            if isIdle {
+            bakedKey = nil
+            // Paused artwork stays on screen; only the baked copy goes.
+            if isIdle, !isPaused {
                 overlay.showIdle()
             }
         }
@@ -347,10 +366,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.setHideWhenIdle(on)
     }
 
+    private func applyIdleBehavior(_ behavior: IdleBehavior) {
+        Settings.idleBehavior = behavior
+        model.idleBehavior = behavior
+        // Blurred artwork while already idle with the wallpaper waits for the next stop.
+        if behavior == .wallpaper, isPaused {
+            endPausedState()
+            beginIdleTransition()
+        }
+    }
+
+    private func applyIdleArtworkDuration(_ duration: IdleArtworkDuration) {
+        Settings.idleArtworkDuration = duration
+        model.idleArtworkDuration = duration
+        if isPaused { schedulePausedTimeout() }
+    }
+
     private func applyDesktopFrameMode(_ mode: DesktopFrameMode) {
         Settings.desktopFrameMode = mode
         model.desktopFrameMode = mode
         overlay.setDesktopFrameMode(mode)
+        bakedKey = nil
         scheduleWallpaperBake()
     }
 
@@ -358,6 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Settings.showDesktopFrameOnSecondaryDisplays = on
         model.showDesktopFrameOnSecondaryDisplays = on
         overlay.setDesktopFrameOnSecondaryDisplays(on)
+        bakedKey = nil
         scheduleWallpaperBake()
     }
 
@@ -365,6 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Settings.useVibrantColors = on
         model.useVibrantColors = on
         overlay.setUseVibrantColors(on)
+        bakedKey = nil
         scheduleWallpaperBake()
     }
 
@@ -394,12 +432,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mainBarAdjustment: model.mainDisplayBarAdjustment,
             secondaryBarAdjustment: model.secondaryDisplayBarAdjustment,
             secondaryCornerRadius: model.secondaryDisplayCornerRadius)
+        bakedKey = nil
         scheduleWallpaperBake()
     }
 
     private func applyMediaDisplayMode(_ mode: MediaDisplayMode) {
         Settings.mediaDisplayMode = mode
         model.mediaDisplayMode = mode
+        bakedKey = nil
         guard !isIdle, let track = lastTrack, let cover = lastCover else { return }
         overlay.update(
             track: track,
@@ -464,6 +504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if wallpaperBaker.isBaked {
                 wallpaperBaker.restore()
             }
+            bakedKey = nil
             overlay.refreshDesktopWallpapers()
             refreshDesktopBackgroundPreview()
             refreshDesktopBackgroundWhenRestored()
@@ -480,6 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.setBackgroundEffects(
             blur: value,
             brightness: model.backgroundBrightness)
+        bakedKey = nil
         scheduleWallpaperBake()
     }
 
@@ -490,6 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.setBackgroundEffects(
             blur: model.backgroundBlur,
             brightness: value)
+        bakedKey = nil
         scheduleWallpaperBake()
     }
 
@@ -674,7 +717,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     @objc private func screensChanged() {
+        // Writing the baked wallpaper makes macOS post this even though the screens are
+        // unchanged; rebuilding then would replay the pause animation.
+        guard !overlay.windowsMatchCurrentScreens() else { return }
         pendingWallpaperBake?.cancel()
+        bakedKey = nil
         if model.backgroundMode == .desktopWallpaper,
            wallpaperBaker.isBaked {
             wallpaperBaker.restore()
@@ -685,7 +732,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshDesktopBackgroundPreview()
             refreshDesktopBackgroundWhenRestored()
         }
-        if isIdle {
+        if isPaused, let track = lastTrack, let cover = lastCover {
+            overlay.update(track: track, cover: cover, canvasURL: nil)
+            overlay.showPausedArtwork(animated: false)
+            scheduleWallpaperBake(delay: remainingPausedBakeDelay())
+        } else if isIdle {
             overlay.showIdle()
         } else if let track = lastTrack, let cover = lastCover {
             overlay.update(
@@ -708,23 +759,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Wallpaper changes are tied to playback/content changes, never Mission Control.
     /// The short delay lets the overlay finish its reveal before it is snapshotted.
-    private func scheduleWallpaperBake() {
+    private func scheduleWallpaperBake(delay: TimeInterval = 1.0) {
         pendingWallpaperBake?.cancel()
-        guard model.bakeInMissionControl, !isIdle else { return }
+        guard model.bakeInMissionControl, !isIdle || isPaused else { return }
 
         let work = DispatchWorkItem { [weak self] in
             guard let self,
                   self.model.bakeInMissionControl,
-                  !self.isIdle else { return }
+                  !self.isIdle || self.isPaused else { return }
+            self.pendingWallpaperBake = nil
+            let key = "\(self.lastTrack?.id ?? "")|\(self.isPaused ? "paused" : "playing")"
+            if key == self.bakedKey, self.wallpaperBaker.isBaked { return }
             // Last chance to capture the real wallpaper for the idle stand-in.
             if !self.wallpaperBaker.isBaked {
                 self.overlay.refreshDesktopWallpapers()
             }
             self.wallpaperBaker.bake(self.overlay.snapshots())
-            self.pendingWallpaperBake = nil
+            self.bakedKey = self.wallpaperBaker.isBaked ? key : nil
         }
         pendingWallpaperBake = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// WallpaperAgent takes a moment to redraw the original after a restore, so a
@@ -738,6 +792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard model.bakeInMissionControl, wallpaperBaker.isBaked else {
             if model.bakeInMissionControl {
                 wallpaperBaker.restore()   // clears any leftover recovery file
+                bakedKey = nil
             }
             overlay.showIdle()
             return
@@ -759,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func restoreWallpaper(afterIdleWithStandIn hasStandIn: Bool, generation: Int) {
         wallpaperBaker.restore()
+        if !wallpaperBaker.isBaked { bakedKey = nil }
         guard !wallpaperBaker.isBaked else {
             // Restore failed; nothing will replace the stand-in, so drop it now.
             overlay.hideWallpaperStandIns()
@@ -767,7 +823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isIdle else { return }
+            guard let self, self.isIdle, !self.isPaused else { return }
             if self.model.backgroundMode == .desktopWallpaper {
                 self.overlay.refreshDesktopWallpapers()
                 self.refreshDesktopBackgroundPreview()
@@ -827,21 +883,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleStopped() {
+        if isIdle {
+            if isPaused, let track = lastTrack {
+                setStatus("Paused — \(track.title)")
+            } else {
+                setStatus("Spotify not playing")
+            }
+            return
+        }
+        // Starts at once, so the effect follows the pause button immediately.
+        enterIdle()
+    }
+
+    private func enterIdle() {
+        guard !isIdle else { return }
         setStatus("Spotify not playing")
-        if !isIdle {
-            isIdle = true
-            currentTrackID = nil     // so playback resumes with a fresh reveal
-            positionAnchor = nil
-            pendingCanvas = nil
-            pendingWallpaperBake?.cancel()
-            pendingWallpaperBake = nil
+        isIdle = true
+        currentTrackID = nil     // so playback resumes with a fresh reveal
+        positionAnchor = nil
+        pendingCanvas = nil
+        pendingWallpaperBake?.cancel()
+        pendingWallpaperBake = nil
+        if model.idleBehavior == .blurredArtwork, lastCover != nil {
+            beginPausedState()
+        } else {
             beginIdleTransition()
         }
+    }
+
+    /// Keeps the blurred cover on screen instead of restoring the wallpaper. Falls back
+    /// to the normal idle behaviour when the overlay has no cover to show.
+    private func beginPausedState() {
+        pendingIdleRetreat?.cancel()
+        pendingIdleRetreat = nil
+        overlay.showPausedArtwork()
+        guard overlay.isShowingPausedArtwork else {
+            beginIdleTransition()
+            return
+        }
+        isPaused = true
+        pausedSince = Date()
+        if let track = lastTrack { setStatus("Paused — \(track.title)") }
+        // Mission Control shows the blurred image too, but only for a lasting pause.
+        scheduleWallpaperBake(delay: Self.pausedBakeDelay)
+        schedulePausedTimeout()
+    }
+
+    private static let pausedBakeDelay: TimeInterval = 10
+
+    /// Time left until the pause has lasted long enough to be baked.
+    private func remainingPausedBakeDelay() -> TimeInterval {
+        let elapsed = pausedSince.map { Date().timeIntervalSince($0) } ?? 0
+        return max(1.5, Self.pausedBakeDelay - elapsed)
+    }
+
+    private func endPausedState() {
+        pendingPausedTimeout?.cancel()
+        pendingPausedTimeout = nil
+        isPaused = false
+        pausedSince = nil
+    }
+
+    /// Ends the paused artwork after the chosen time (never for "forever"); counts from
+    /// when playback stopped, so changing the duration while paused adjusts the rest.
+    private func schedulePausedTimeout() {
+        pendingPausedTimeout?.cancel()
+        pendingPausedTimeout = nil
+        guard isPaused, let seconds = model.idleArtworkDuration.seconds else { return }
+        let elapsed = pausedSince.map { Date().timeIntervalSince($0) } ?? 0
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isPaused else { return }
+            self.pendingPausedTimeout = nil
+            self.endPausedState()
+            self.beginIdleTransition()
+        }
+        pendingPausedTimeout = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(0, seconds - elapsed), execute: work)
     }
 
     private func handlePlaying(trackID: String) {
         pendingIdleRetreat?.cancel()
         pendingIdleRetreat = nil
+        endPausedState()
         isIdle = false
 
         guard trackID != currentTrackID else { return }
