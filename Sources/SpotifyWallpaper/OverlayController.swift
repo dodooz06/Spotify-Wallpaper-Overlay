@@ -15,6 +15,8 @@ final class OverlayController {
     private var lyricsSize = SongInfoSize.standard
     private var lyrics: Lyrics?
     private var lyricsLine: Int?
+    private var showProgress = true
+    private var progress: (elapsed: Double, duration: Double)?
     private var backgroundMode = OverlayBackgroundMode.albumColors
     private var backgroundBlur = 0.0
     private var backgroundBrightness = 0.0
@@ -71,6 +73,11 @@ final class OverlayController {
                 show: showLyrics, position: lyricsPosition, size: lyricsSize)
             $0.overlayView.setLyrics(lyrics)
             $0.overlayView.setLyricsLine(lyricsLine, animated: false)
+            $0.overlayView.setShowProgress(showProgress)
+            if let progress {
+                $0.overlayView.setPlaybackProgress(
+                    elapsed: progress.elapsed, duration: progress.duration)
+            }
             applyBackground(to: $0)
         }
         windows.forEach { $0.orderFrontRegardless() }
@@ -173,6 +180,18 @@ final class OverlayController {
         guard index != lyricsLine else { return }
         lyricsLine = index
         windows.forEach { $0.overlayView.setLyricsLine(index, animated: animated) }
+    }
+
+    func setShowProgress(_ show: Bool) {
+        showProgress = show
+        windows.forEach { $0.overlayView.setShowProgress(show) }
+    }
+
+    func setPlaybackProgress(elapsed: Double, duration: Double) {
+        progress = (elapsed, duration)
+        windows.forEach {
+            $0.overlayView.setPlaybackProgress(elapsed: elapsed, duration: duration)
+        }
     }
 
     func revealSongInfo() {

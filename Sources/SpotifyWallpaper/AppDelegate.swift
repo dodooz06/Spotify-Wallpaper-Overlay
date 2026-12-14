@@ -85,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.songInfoPosition = Settings.songInfoPosition
         model.songInfoSize = Settings.songInfoSize
         model.clickToRevealSongInfo = Settings.clickToRevealSongInfo
+        model.showProgress = Settings.showProgress
         model.showLyrics = Settings.showLyrics
         model.lyricsPosition = Settings.lyricsPosition
         model.lyricsSize = Settings.lyricsSize
@@ -140,6 +141,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.setClickToRevealSongInfo = { [weak self] on in
             self?.applyClickToRevealSongInfo(on)
         }
+        model.setShowProgress = { [weak self] on in
+            self?.applyShowProgress(on)
+        }
         model.setShowLyrics = { [weak self] on in
             self?.applyShowLyrics(on)
         }
@@ -189,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.setSongInfoVisibility(model.songInfoVisibility)
         overlay.setSongInfoPosition(model.songInfoPosition)
         overlay.setSongInfoSize(model.songInfoSize)
+        overlay.setShowProgress(model.showProgress)
         overlay.setLyricsOptions(
             show: model.showLyrics,
             position: model.lyricsPosition,
@@ -471,6 +476,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.clickToRevealSongInfo = on
     }
 
+    private func applyShowProgress(_ on: Bool) {
+        Settings.showProgress = on
+        model.showProgress = on
+        overlay.setShowProgress(on)
+        tickProgress()
+    }
+
     private func applyShowLyrics(_ on: Bool) {
         Settings.showLyrics = on
         model.showLyrics = on
@@ -702,7 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.timer = timer
 
         let lyricsTimer = Timer(timeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
-            self?.tickLyrics()
+            self?.tickPlayback()
         }
         RunLoop.main.add(lyricsTimer, forMode: .common)
         self.lyricsTimer = lyricsTimer
@@ -870,10 +882,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handle(_ result: SpotifyPlaybackProbe) {
         switch result {
         case .playing(let trackID, let position):
-            handlePlaying(trackID: trackID)
+            // The clock first, so a song that appears now shows its real progress.
             if let position {
                 updatePosition(position, trackID: trackID)
             }
+            handlePlaying(trackID: trackID)
         case .stopped:
             handleStopped()
         case .unavailable:
@@ -982,6 +995,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ? lastCanvasURL : nil)
             ensureLyrics(for: track)
             applyLyrics()
+            tickProgress()
             scheduleWallpaperBake()
             return
         }
@@ -1047,6 +1061,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             canvasURL: model.mediaDisplayMode == .canvasWhenAvailable
                 ? canvasURL : nil)
         applyLyrics()
+        tickProgress()
         scheduleWallpaperBake()
     }
 
@@ -1103,7 +1118,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             seconds: seconds, hostTime: reading.hostTime))
     }
 
-    private func tickLyrics() { tickLyrics(animated: true) }
+    private func tickPlayback() {
+        tickLyrics(animated: true)
+        tickProgress()
+    }
+
+    /// Moves the progress bar on the same extrapolated clock as the lyrics.
+    private func tickProgress() {
+        guard model.showProgress, !isIdle,
+              let track = lastTrack, track.id == currentTrackID, track.durationMs > 0,
+              let anchor = positionAnchor, anchor.trackID == track.id else { return }
+        let position = anchor.position.seconds +
+            (CACurrentMediaTime() - anchor.position.hostTime)
+        overlay.setPlaybackProgress(
+            elapsed: position, duration: Double(track.durationMs) / 1000)
+    }
 
     private func tickLyrics(animated: Bool) {
         guard model.showLyrics, !isIdle,

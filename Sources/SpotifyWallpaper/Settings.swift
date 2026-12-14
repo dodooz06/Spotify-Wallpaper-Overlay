@@ -97,6 +97,7 @@ enum Settings {
     private static let songInfoSizeKey = "songInfoSize"
     private static let clickToRevealSongInfoKey = "clickToRevealSongInfo"
     private static let showLyricsKey = "showLyrics"
+    private static let showProgressKey = "showProgress"
     private static let lyricsPositionKey = "lyricsPosition"
     private static let lyricsSizeKey = "lyricsSize"
     private static let backgroundModeKey = "backgroundMode"
@@ -225,6 +226,12 @@ enum Settings {
     static var showLyrics: Bool {
         get { boolOrTrue(showLyricsKey) }
         set { UserDefaults.standard.set(newValue, forKey: showLyricsKey) }
+    }
+
+    /// Thin bar with the elapsed and remaining time under the song info.
+    static var showProgress: Bool {
+        get { boolOrTrue(showProgressKey) }
+        set { UserDefaults.standard.set(newValue, forKey: showProgressKey) }
     }
 
     static var lyricsPosition: LyricsPosition {

@@ -227,6 +227,14 @@ struct SettingsView: View {
                     ])
                 Divider()
                 SettingToggle(
+                    title: "Progress bar",
+                    description: "Shows the elapsed and remaining time under the artist.",
+                    isOn: Binding(
+                        get: { model.showProgress },
+                        set: { model.setShowProgress($0) }),
+                    isEnabled: model.songInfoVisibility != .never)
+                Divider()
+                SettingToggle(
                     title: "Reveal when desktop is clicked",
                     description: "Shows song info briefly without consuming the click.",
                     isOn: Binding(
@@ -897,6 +905,10 @@ private struct DesktopPreview: View {
                 .font(.system(size: 9 * scale, weight: .medium))
                 .foregroundStyle(.white.opacity(0.70))
                 .lineLimit(1)
+            if model.showProgress {
+                progressPreview(width: size.width * 0.20 * scale, scale: scale)
+                    .padding(.top, 3 * scale)
+            }
         }
         .foregroundStyle(.white)
         .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
@@ -906,6 +918,24 @@ private struct DesktopPreview: View {
             maxHeight: .infinity,
             alignment: songInfoAlignment)
         .padding(songInfoPadding(in: size))
+    }
+
+    private func progressPreview(width: CGFloat, scale: CGFloat) -> some View {
+        VStack(spacing: 2 * scale) {
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.28))
+                Capsule().fill(.white).frame(width: width * 0.38)
+            }
+            .frame(width: width, height: max(1.5, 2 * scale))
+            HStack(spacing: 0) {
+                Text("1:24")
+                Spacer(minLength: 0)
+                Text("\u{2212}2:13")
+            }
+            .font(.system(size: 6 * scale, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.65))
+            .frame(width: width)
+        }
     }
 
     /// The card alone, or beside the lyrics column when lyrics are on. While paused the

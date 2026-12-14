@@ -54,6 +54,7 @@ final class OverlayContentView: NSView {
     private let titleLayer = CATextLayer()
     private let artistLayer = CATextLayer()
     private let lyricsLayer = LyricsLayer()
+    private let progressLayer = ProgressBarLayer()
     private let barLayer = CALayer()
     private let cornerLayer = CAShapeLayer()
 
@@ -80,6 +81,7 @@ final class OverlayContentView: NSView {
     private var showLyrics = true
     private var lyricsPosition = LyricsPosition.right
     private var lyricsSize = SongInfoSize.standard
+    private var showProgress = true
     /// Whether the artwork makes room for a lyrics column. Kept across a song change
     /// until the new song's lookup finishes, so the card doesn't bounce to the center
     /// and back between two songs that both have lyrics.
@@ -111,6 +113,9 @@ final class OverlayContentView: NSView {
     var isShowingPausedArtwork: Bool { isPaused }
 
     var hasVisibleContent: Bool { !contentLayer.isHidden }
+
+    /// Title, artist and progress row: shown, hidden and faded together.
+    private var songInfoLayers: [CALayer] { [titleLayer, artistLayer, progressLayer] }
 
     private var scale: CGFloat { window?.backingScaleFactor ?? 2 }
 
@@ -150,6 +155,7 @@ final class OverlayContentView: NSView {
         let savedTitleHidden = titleLayer.isHidden
         let savedArtistHidden = artistLayer.isHidden
         let savedLyricsHidden = lyricsLayer.isHidden
+        let savedProgressHidden = progressLayer.isHidden
         let savedCardHidden = cardLayer.isHidden
         let savedPlayerHidden = playerLayer.isHidden
         let savedCardContents = cardLayer.contents
@@ -159,6 +165,7 @@ final class OverlayContentView: NSView {
         titleLayer.isHidden = true
         artistLayer.isHidden = true
         lyricsLayer.isHidden = true
+        progressLayer.isHidden = true
         if player != nil {
             if let videoFrame = currentVideoFrame() {
                 cardLayer.contents = videoFrame
@@ -174,6 +181,7 @@ final class OverlayContentView: NSView {
             titleLayer.isHidden = savedTitleHidden
             artistLayer.isHidden = savedArtistHidden
             lyricsLayer.isHidden = savedLyricsHidden
+            progressLayer.isHidden = savedProgressHidden
             cardLayer.isHidden = savedCardHidden
             playerLayer.isHidden = savedPlayerHidden
             cardLayer.contents = savedCardContents
@@ -241,6 +249,7 @@ final class OverlayContentView: NSView {
         configureText(artistLayer, color: NSColor(white: 1, alpha: 0.65))
         contentLayer.addSublayer(titleLayer)
         contentLayer.addSublayer(artistLayer)
+        contentLayer.addSublayer(progressLayer)
         contentLayer.addSublayer(lyricsLayer)
 
         // Always-on overlays, above the content, so they persist even when idle.
@@ -342,41 +351,51 @@ final class OverlayContentView: NSView {
         let titleHeight = titleSize * 1.4
         let artistHeight = artistSize * 1.4
         let gap = artistSize * 0.2
-        let blockHeight = titleHeight + gap + artistHeight
+        // The progress row sits under the artist, inside the same block.
+        let showsProgressRow = showProgress && progressLayer.hasDuration
+        var progressMetrics = ProgressBarLayer.Metrics(
+            barWidth: b.width * 0.20 * sizeScale,
+            thickness: max(2.5, (artistSize * 0.16).rounded()),
+            fontSize: max(10, artistSize * 0.62),
+            alignment: .left)
+        let progressHeight = showsProgressRow ? progressMetrics.height : 0
+        let progressGap = showsProgressRow ? artistSize * 0.6 : 0
+        let blockHeight = titleHeight + gap + artistHeight + progressGap + progressHeight
         let contentTop = b.height - barHeight
 
         let textWidth: CGFloat
         let textX: CGFloat
-        let artistY: CGFloat
+        let blockY: CGFloat   // bottom of the whole block
         let alignment: CATextLayerAlignmentMode
         switch songInfoPosition {
         case .bottomLeft:
             textWidth = b.width * 0.46
             textX = margin
-            artistY = b.height * 0.06
+            blockY = b.height * 0.06
             alignment = .left
         case .bottomRight:
             textWidth = b.width * 0.46
             textX = b.width - margin - textWidth
-            artistY = b.height * 0.06
+            blockY = b.height * 0.06
             alignment = .right
         case .topLeft:
             textWidth = b.width * 0.46
             textX = margin
-            artistY = contentTop - margin - blockHeight
+            blockY = contentTop - margin - blockHeight
             alignment = .left
         case .topRight:
             textWidth = b.width * 0.46
             textX = b.width - margin - textWidth
-            artistY = contentTop - margin - blockHeight
+            blockY = contentTop - margin - blockHeight
             alignment = .right
         case .center:
             textWidth = b.width * 0.80
             textX = b.width * 0.10
-            artistY = (contentTop - blockHeight) / 2
+            blockY = (contentTop - blockHeight) / 2
             alignment = .center
         }
 
+        let artistY = blockY + progressHeight + progressGap
         applyFont(titleLayer, size: titleSize, weight: .bold, scale: s)
         applyFont(artistLayer, size: artistSize, weight: .medium, scale: s)
         titleLayer.alignmentMode = alignment
@@ -388,12 +407,21 @@ final class OverlayContentView: NSView {
             y: artistY + artistHeight + gap,
             width: textWidth,
             height: titleHeight)
+        switch alignment {
+        case .right: progressMetrics.alignment = .right
+        case .center: progressMetrics.alignment = .center
+        default: progressMetrics.alignment = .left
+        }
+        progressLayer.frame = CGRect(
+            x: textX, y: blockY, width: textWidth, height: progressMetrics.height)
+        progressLayer.configure(progressMetrics, scale: s)
+        progressLayer.isHidden = !showsProgressRow
 
         // Keep the lyrics clear of a corner title/artist block on the same side.
         let songInfoRect: CGRect? =
             songInfoVisibility == .never || songInfoPosition == .center
             ? nil
-            : CGRect(x: textX, y: artistY, width: textWidth, height: blockHeight)
+            : CGRect(x: textX, y: blockY, width: textWidth, height: blockHeight)
         layoutLyrics(
             in: b, alignedWith: cardRect, scale: s, avoiding: songInfoRect)
     }
@@ -478,6 +506,10 @@ final class OverlayContentView: NSView {
         let outgoing = shouldSlide ? snapshotScene() : nil
         if lyricsLayer.trackID != track.id {
             clearLyricsKeepingLayout()
+        }
+        if isNewTrack {
+            // Starts from zero until the playback clock says otherwise.
+            setPlaybackProgress(elapsed: 0, duration: Double(track.durationMs) / 1000)
         }
 
         let base = ColorExtractor.vibrant(from: cover)
@@ -625,6 +657,12 @@ final class OverlayContentView: NSView {
             container.addSublayer(text)
         }
 
+        if !progressLayer.isHidden {
+            let progress = progressLayer.makeStillCopy()
+            copyPresentationGeometry(from: progressLayer, to: progress)
+            container.addSublayer(progress)
+        }
+
         // The real layers are the incoming scene, so the snapshot belongs underneath.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -684,6 +722,7 @@ final class OverlayContentView: NSView {
             (playerLayer, 1.10),
             (titleLayer, 1.18),
             (artistLayer, 1.15),
+            (progressLayer, 1.15),
             (lyricsLayer, 1.22),
         ]
         for (foreground, depth) in incomingLayers {
@@ -703,15 +742,13 @@ final class OverlayContentView: NSView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        titleLayer.opacity = 1
-        artistLayer.opacity = 1
+        for layer in songInfoLayers { layer.opacity = 1 }
         CATransaction.commit()
-        titleLayer.removeAnimation(forKey: "delayed-text-fade")
-        artistLayer.removeAnimation(forKey: "delayed-text-fade")
+        for layer in songInfoLayers { layer.removeAnimation(forKey: "delayed-text-fade") }
 
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isIdle else { return }
-            for textLayer in [self.titleLayer, self.artistLayer] {
+            for textLayer in self.songInfoLayers {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 textLayer.opacity = 0
@@ -733,8 +770,7 @@ final class OverlayContentView: NSView {
     private func applySongInfoVisibility() {
         textHideWorkItem?.cancel()
         textHideWorkItem = nil
-        titleLayer.removeAnimation(forKey: "delayed-text-fade")
-        artistLayer.removeAnimation(forKey: "delayed-text-fade")
+        for layer in songInfoLayers { layer.removeAnimation(forKey: "delayed-text-fade") }
 
         switch songInfoVisibility {
         case .briefly:
@@ -749,8 +785,7 @@ final class OverlayContentView: NSView {
     private func setTextOpacity(_ opacity: Float) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        titleLayer.opacity = opacity
-        artistLayer.opacity = opacity
+        for layer in songInfoLayers { layer.opacity = opacity }
         CATransaction.commit()
     }
 
@@ -837,6 +872,19 @@ final class OverlayContentView: NSView {
             spring.duration = spring.settlingDuration
             card.add(spring, forKey: "lyrics-glide")
         }
+    }
+
+    func setShowProgress(_ show: Bool) {
+        guard show != showProgress else { return }
+        showProgress = show
+        needsLayout = true
+    }
+
+    /// Where playback is in the current song, in seconds.
+    func setPlaybackProgress(elapsed: Double, duration: Double) {
+        let hadDuration = progressLayer.hasDuration
+        progressLayer.setProgress(elapsed: elapsed, duration: duration)
+        if progressLayer.hasDuration != hadDuration { needsLayout = true }
     }
 
     func revealSongInfo() {
@@ -948,6 +996,8 @@ final class OverlayContentView: NSView {
         artistLayer.removeAllAnimations()
         titleLayer.opacity = 0
         artistLayer.opacity = 0
+        progressLayer.removeAllAnimations()
+        progressLayer.opacity = 0
         lyricsLayer.removeAnimation(forKey: "text-fade-in")
         lyricsLayer.removeAnimation(forKey: "text-fade-out")
         lyricsLayer.opacity = 0
@@ -972,6 +1022,7 @@ final class OverlayContentView: NSView {
         let fromTitle = titleLayer.presentation()?.opacity ?? titleLayer.opacity
         let fromArtist = artistLayer.presentation()?.opacity ?? artistLayer.opacity
         let fromLyrics = lyricsLayer.presentation()?.opacity ?? lyricsLayer.opacity
+        let fromProgress = progressLayer.presentation()?.opacity ?? progressLayer.opacity
         // A frozen Canvas frame was never Ken-Burns-zoomed, so it starts at 1.
         let fromZoom: CGFloat = zoomFrozen ? 1 : presented(cardLayer, "transform.scale", 1)
         let fromDrift = gradientLayer.presentation()?.startPoint ??
@@ -994,7 +1045,8 @@ final class OverlayContentView: NSView {
         titleLayer.opacity = 0
         artistLayer.opacity = 0
         lyricsLayer.opacity = 0
-        for text in [titleLayer, artistLayer, lyricsLayer] as [CALayer] {
+        progressLayer.opacity = 0
+        for text in [titleLayer, artistLayer, progressLayer, lyricsLayer] as [CALayer] {
             text.removeAnimation(forKey: "delayed-text-fade")
             text.removeAnimation(forKey: "text-fade-in")
             text.removeAnimation(forKey: "text-fade-out")
@@ -1024,6 +1076,8 @@ final class OverlayContentView: NSView {
             motion("opacity", fromArtist, 0, d), forKey: "text-fade-out")
         lyricsLayer.add(
             motion("opacity", fromLyrics, 0, d), forKey: "text-fade-out")
+        progressLayer.add(
+            motion("opacity", fromProgress, 0, d), forKey: "text-fade-out")
         // Settle the ambient zoom instead of snapping it back; the blurred copy follows
         // the same curve so the two stay aligned during the cross-fade.
         cardLayer.add(
@@ -1048,6 +1102,7 @@ final class OverlayContentView: NSView {
         let fromTitle = titleLayer.presentation()?.opacity ?? 0
         let fromArtist = artistLayer.presentation()?.opacity ?? 0
         let fromLyrics = lyricsLayer.presentation()?.opacity ?? 0
+        let fromProgress = progressLayer.presentation()?.opacity ?? 0
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1057,7 +1112,7 @@ final class OverlayContentView: NSView {
         blurredCardLayer.opacity = 0
         dimLayer.removeAllAnimations()
         dimLayer.opacity = 0
-        for text in [titleLayer, artistLayer, lyricsLayer] as [CALayer] {
+        for text in [titleLayer, artistLayer, progressLayer, lyricsLayer] as [CALayer] {
             text.removeAnimation(forKey: "text-fade-out")
         }
         lyricsLayer.opacity = 1
@@ -1084,6 +1139,9 @@ final class OverlayContentView: NSView {
                 forKey: "text-fade-in")
             artistLayer.add(
                 motion("opacity", fromArtist, artistLayer.opacity, d),
+                forKey: "text-fade-in")
+            progressLayer.add(
+                motion("opacity", fromProgress, progressLayer.opacity, d),
                 forKey: "text-fade-in")
         }
         CATransaction.commit()
@@ -1241,7 +1299,7 @@ final class OverlayContentView: NSView {
         dimLayer.opacity = 0
         cardLayer.removeAnimation(forKey: "kenburns-settle")
         gradientLayer.removeAnimation(forKey: "drift-settle")
-        for text in [titleLayer, artistLayer, lyricsLayer] as [CALayer] {
+        for text in [titleLayer, artistLayer, progressLayer, lyricsLayer] as [CALayer] {
             text.removeAnimation(forKey: "text-fade-out")
             text.removeAnimation(forKey: "text-fade-in")
         }

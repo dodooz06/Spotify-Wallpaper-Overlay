@@ -45,6 +45,7 @@ final class AppModel: ObservableObject {
     @Published var songInfoPosition = SongInfoPosition.bottomLeft
     @Published var songInfoSize = SongInfoSize.standard
     @Published var clickToRevealSongInfo = false
+    @Published var showProgress = true
     @Published var showLyrics = true
     @Published var lyricsPosition = LyricsPosition.right
     @Published var lyricsSize = SongInfoSize.standard
@@ -77,6 +78,7 @@ final class AppModel: ObservableObject {
     var setSongInfoPosition: (SongInfoPosition) -> Void = { _ in }
     var setSongInfoSize: (SongInfoSize) -> Void = { _ in }
     var setClickToRevealSongInfo: (Bool) -> Void = { _ in }
+    var setShowProgress: (Bool) -> Void = { _ in }
     var setShowLyrics: (Bool) -> Void = { _ in }
     var setLyricsPosition: (LyricsPosition) -> Void = { _ in }
     var setLyricsSize: (SongInfoSize) -> Void = { _ in }
